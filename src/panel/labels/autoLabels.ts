@@ -28,6 +28,8 @@ import { historyLabelSet } from "./historyNames.ts";
 
 type LabelRecord = WorldLabel & { names: LabelNames };
 
+export type AutoLabelTarget = { id: string; code?: string; name: string; lat: number; lng: number };
+
 export type AutoLabelOptions = {
   language?: LabelLanguageMode;
   english?: boolean;
@@ -41,6 +43,8 @@ export type AutoLabelOptions = {
   city?: boolean;
   /** The region archives the map shows, where the city names come from. */
   regions?: string[];
+  /** Explicit places to label on their own, bypassing automatic neighbourhood/collision culling. */
+  onlyTargets?: AutoLabelTarget[];
   /** Most label layers to create (lowest priority dropped first). */
   maxLabels?: number;
   /** The map's look: labels take their colours from it (light text on dark maps, dark on light ones). */
@@ -119,119 +123,142 @@ export async function autoLabels(mapId: string, options: AutoLabelOptions = {}):
 
   const design = options.design ?? null;
   type Prepared = MeasuredLabel & { record: LabelRecord; raw: string; subtitle: string | null };
-  const prepared: Prepared[] = [];
-  // The screen angle of a street or a river over the city frames it can show in: the median, so a
-  // name placed for a turning camera takes the room it needs most of the time.
-  const cityFrames = cameras.filter((c) => c.zoom >= CITY_DETAIL_ZOOM);
-  const angleOf = (record: LabelRecord): number | null => {
-    if (!record.along) return null;
-    const angles: number[] = [];
-    const step = Math.max(1, Math.floor(cityFrames.length / 24));
-    for (let i = 0; i < cityFrames.length; i += step) {
-      const view = cityFrames[i];
-      if (view.zoom < record.minZoom) continue;
-      const viewport = { width: info.width, height: info.height };
-      const a = projectPoint(view, viewport, record.along.from, { projection: info.projection });
-      const b = projectPoint(view, viewport, record.along.to, { projection: info.projection });
-      let deg = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
-      if (deg > 90) deg -= 180;
-      if (deg < -90) deg += 180;
-      angles.push(deg);
-    }
-    if (!angles.length) return 0;
-    angles.sort((x, y) => x - y);
-    return angles[Math.floor(angles.length / 2)];
-  };
-  const add = (record: LabelRecord) => {
-    const band = zoomBand(record, record.id, placeMaxZoom);
-    if (band.minZoom > highestZoom || band.maxZoom < lowestZoom) return;
-    const named = labelText(record.names, record.country, record.region, language, english);
-    const raw = named.text;
-    if (!raw) return;
-    const nature = record.kind === "nature" && record.nature ? record.nature : null;
-    // A peak says how high it is under its name, after its English name when that line is asked for.
-    const subtitle = nature === "peak" && record.elevation ? [named.subtitle, formatElevation(record.elevation)].filter(Boolean).join(" · ") : named.subtitle;
-    const measured = measureLabel({ record, labelId: record.id, raw, subtitle, template, scale, design: design ? { width: design.width, height: design.height } : null, dot: template.dots, placeMaxZoom, angle: angleOf(record) });
-    const frames = past?.frames.get(record.id);
-    if (frames) measured.candidate.frames = frames;
-    prepared.push({ ...measured, record, raw, subtitle: record.along ? null : subtitle });
-  };
-  // With a year of the past on the map, its states and empires are the country names.
-  const past = historyLabelSet(cameras, options.history ?? null);
-  if (options.countries ?? true) (past ? (past.records as LabelRecord[]) : data.countries).forEach(add);
-  if (options.places ?? true) data.places.forEach(add);
-  const water = options.water ?? true;
-  const land = options.land ?? true;
-  for (const record of data.nature ?? []) {
-    if (!record.nature) continue;
-    const group = natureGroup(record.nature);
-    if ((group === "water" && water) || (group === "land" && land)) add(record);
-  }
-  let cityRead: Awaited<ReturnType<typeof cityLabelRecords>> | null = null;
-  if ((options.city ?? true) && options.regions?.length && cityFrames.length) {
-    // The country the move is closest to at its closest: its language is the one OpenStreetMap's
-    // plain names are written in.
-    const deepest = cityFrames.reduce((best, view) => (view.zoom > best.zoom ? view : best), cityFrames[0]);
-    let country = "";
-    let nearest = Infinity;
-    for (const place of data.places) {
-      const d = Math.hypot((place.lng - deepest.center.lng) * Math.cos((deepest.center.lat * Math.PI) / 180), place.lat - deepest.center.lat);
-      if (d < nearest) {
-        nearest = d;
-        country = place.country;
-      }
-    }
-    cityRead = await cityLabelRecords(options.regions, cameras, { width: info.width, height: info.height }, country);
-    // A district the world data already names (a large suburb, a town) is named once, by the world.
-    const worldNames = data.places.filter((p) => Math.abs(p.lat - deepest.center.lat) < 1 && Math.abs(p.lng - deepest.center.lng) < 1.5);
-    for (const record of cityRead.records) {
-      const english = record.names.en;
-      if (record.city === "district" && worldNames.some((p) => p.names.en === english && Math.hypot(p.lat - record.lat, p.lng - record.lng) < 0.04)) continue;
-      add(record as unknown as LabelRecord);
-    }
-    lap("city");
-  }
+  let kept: { track: { id: string; intervals: [number, number][] }; label: Prepared }[] = [];
+  let candidatesCount = 0;
 
-  lap("prepare");
-  const frameZones = zoneBoxes(options.zones ?? [], { width: info.width, height: info.height }, info.frameRate, cameras.length);
-  const place = (candidates: LabelCandidate[]) =>
-    placeLabels(candidates, cameras, {
-      viewport: { width: info.width, height: info.height },
-      projection: info.projection,
-      margin: 24 * scale,
-      padding: 6 * scale,
-      minFrames: Math.round(info.frameRate * 0.8),
-      keepOut: (frame) => {
-        const boxes: Box[] = zonesOnFrame(frameZones, frame).slice();
-        for (const area of options.keepOut ?? []) {
-          if (frame < area.fromFrame || frame >= area.toFrame) continue;
-          const p = projectPoint(cameras[frame], { width: info.width, height: info.height }, area, { projection: info.projection });
-          if (p.visible) boxes.push({ x: p.x + area.dx, y: p.y + area.dy, width: area.width, height: area.height });
-        }
-        return boxes;
+  if (options.onlyTargets) {
+    const byCountry = new Map(data.countries.map((record) => [record.country, record]));
+    for (const target of options.onlyTargets) {
+      const base = target.code ? byCountry.get(target.code) : undefined;
+      const custom = base && target.name && target.name !== (base.names.en ?? base.country);
+      const record: LabelRecord = base
+        ? { ...base, minZoom: 0, maxZoom: 22, names: custom ? { ...base.names, en: target.name } : base.names }
+        : { id: target.id, kind: "country", lat: target.lat, lng: target.lng, country: target.code ?? "", rank: 1, minZoom: 0, maxZoom: 22, population: 0, names: { en: target.name } };
+      const named = custom ? { text: target.name, subtitle: null } : labelText(record.names, record.country, record.region, language, english);
+      const raw = named.text || target.name;
+      if (!raw) continue;
+      const measured = measureLabel({ record, labelId: record.id, raw, subtitle: named.subtitle, template, scale, design: design ? { width: design.width, height: design.height } : null, dot: false, placeMaxZoom: 99, angle: null });
+      kept.push({ track: { id: record.id, intervals: [[0, cameras.length]] }, label: { ...measured, record, raw, subtitle: named.subtitle } });
+    }
+    candidatesCount = kept.length;
+    lap("prepare");
+    lap("place");
+  } else {
+    const prepared: Prepared[] = [];
+    // The screen angle of a street or a river over the city frames it can show in: the median, so a
+    // name placed for a turning camera takes the room it needs most of the time.
+    const cityFrames = cameras.filter((c) => c.zoom >= CITY_DETAIL_ZOOM);
+    const angleOf = (record: LabelRecord): number | null => {
+      if (!record.along) return null;
+      const angles: number[] = [];
+      const step = Math.max(1, Math.floor(cityFrames.length / 24));
+      for (let i = 0; i < cityFrames.length; i += step) {
+        const view = cityFrames[i];
+        if (view.zoom < record.minZoom) continue;
+        const viewport = { width: info.width, height: info.height };
+        const a = projectPoint(view, viewport, record.along.from, { projection: info.projection });
+        const b = projectPoint(view, viewport, record.along.to, { projection: info.projection });
+        let deg = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+        if (deg > 90) deg -= 180;
+        if (deg < -90) deg += 180;
+        angles.push(deg);
       }
-    });
-  const byId = new Map(prepared.map((p) => [p.record.id, p]));
-  const max = options.maxLabels ?? 150;
-  let tracks = place(prepared.map((p) => p.candidate));
-  // Every kind of city name within its share of the budget (core/labels/budget.ts); the chosen names
-  // are then placed again on their own, so the names left out leave no holes where they would have been.
-  const chosen = chooseWithShares(
-    tracks.map((track) => {
-      const kind = featureClassOf(track.id);
-      return { id: track.id, priority: byId.get(track.id)!.candidate.priority, share: kind && featureGroup(kind) === "city" ? kind : null };
-    }),
-    max
-  );
-  if (chosen.length < tracks.length) {
-    const wanted = new Set(chosen);
-    tracks = place(prepared.filter((p) => wanted.has(p.record.id)).map((p) => p.candidate));
+      if (!angles.length) return 0;
+      angles.sort((x, y) => x - y);
+      return angles[Math.floor(angles.length / 2)];
+    };
+    const add = (record: LabelRecord) => {
+      const band = zoomBand(record, record.id, placeMaxZoom);
+      if (band.minZoom > highestZoom || band.maxZoom < lowestZoom) return;
+      const named = labelText(record.names, record.country, record.region, language, english);
+      const raw = named.text;
+      if (!raw) return;
+      const nature = record.kind === "nature" && record.nature ? record.nature : null;
+      // A peak says how high it is under its name, after its English name when that line is asked for.
+      const subtitle = nature === "peak" && record.elevation ? [named.subtitle, formatElevation(record.elevation)].filter(Boolean).join(" · ") : named.subtitle;
+      const measured = measureLabel({ record, labelId: record.id, raw, subtitle, template, scale, design: design ? { width: design.width, height: design.height } : null, dot: template.dots, placeMaxZoom, angle: angleOf(record) });
+      const frames = past?.frames.get(record.id);
+      if (frames) measured.candidate.frames = frames;
+      prepared.push({ ...measured, record, raw, subtitle: record.along ? null : subtitle });
+    };
+    // With a year of the past on the map, its states and empires are the country names.
+    const past = historyLabelSet(cameras, options.history ?? null);
+    if (options.countries ?? true) (past ? (past.records as LabelRecord[]) : data.countries).forEach(add);
+    if (options.places ?? true) data.places.forEach(add);
+    const water = options.water ?? true;
+    const land = options.land ?? true;
+    for (const record of data.nature ?? []) {
+      if (!record.nature) continue;
+      const group = natureGroup(record.nature);
+      if ((group === "water" && water) || (group === "land" && land)) add(record);
+    }
+    let cityRead: Awaited<ReturnType<typeof cityLabelRecords>> | null = null;
+    if ((options.city ?? true) && options.regions?.length && cityFrames.length) {
+      // The country the move is closest to at its closest: its language is the one OpenStreetMap's
+      // plain names are written in.
+      const deepest = cityFrames.reduce((best, view) => (view.zoom > best.zoom ? view : best), cityFrames[0]);
+      let country = "";
+      let nearest = Infinity;
+      for (const place of data.places) {
+        const d = Math.hypot((place.lng - deepest.center.lng) * Math.cos((deepest.center.lat * Math.PI) / 180), place.lat - deepest.center.lat);
+        if (d < nearest) {
+          nearest = d;
+          country = place.country;
+        }
+      }
+      cityRead = await cityLabelRecords(options.regions, cameras, { width: info.width, height: info.height }, country);
+      // A district the world data already names (a large suburb, a town) is named once, by the world.
+      const worldNames = data.places.filter((p) => Math.abs(p.lat - deepest.center.lat) < 1 && Math.abs(p.lng - deepest.center.lng) < 1.5);
+      for (const record of cityRead.records) {
+        const english = record.names.en;
+        if (record.city === "district" && worldNames.some((p) => p.names.en === english && Math.hypot(p.lat - record.lat, p.lng - record.lng) < 0.04)) continue;
+        add(record as unknown as LabelRecord);
+      }
+      lap("city");
+    }
+
+    lap("prepare");
+    const frameZones = zoneBoxes(options.zones ?? [], { width: info.width, height: info.height }, info.frameRate, cameras.length);
+    const place = (candidates: LabelCandidate[]) =>
+      placeLabels(candidates, cameras, {
+        viewport: { width: info.width, height: info.height },
+        projection: info.projection,
+        margin: 24 * scale,
+        padding: 6 * scale,
+        minFrames: Math.round(info.frameRate * 0.8),
+        keepOut: (frame) => {
+          const boxes: Box[] = zonesOnFrame(frameZones, frame).slice();
+          for (const area of options.keepOut ?? []) {
+            if (frame < area.fromFrame || frame >= area.toFrame) continue;
+            const p = projectPoint(cameras[frame], { width: info.width, height: info.height }, area, { projection: info.projection });
+            if (p.visible) boxes.push({ x: p.x + area.dx, y: p.y + area.dy, width: area.width, height: area.height });
+          }
+          return boxes;
+        }
+      });
+    const byId = new Map(prepared.map((p) => [p.record.id, p]));
+    const max = options.maxLabels ?? 150;
+    let tracks = place(prepared.map((p) => p.candidate));
+    // Every kind of city name within its share of the budget (core/labels/budget.ts); the chosen names
+    // are then placed again on their own, so the names left out leave no holes where they would have been.
+    const chosen = chooseWithShares(
+      tracks.map((track) => {
+        const kind = featureClassOf(track.id);
+        return { id: track.id, priority: byId.get(track.id)!.candidate.priority, share: kind && featureGroup(kind) === "city" ? kind : null };
+      }),
+      max
+    );
+    if (chosen.length < tracks.length) {
+      const wanted = new Set(chosen);
+      tracks = place(prepared.filter((p) => wanted.has(p.record.id)).map((p) => p.candidate));
+    }
+    lap("place");
+    candidatesCount = prepared.length;
+    kept = tracks
+      .map((track) => ({ track, label: byId.get(track.id)! }))
+      .sort((a, b) => a.label.candidate.priority - b.label.candidate.priority)
+      .slice(0, max);
   }
-  lap("place");
-  const kept = tracks
-    .map((track) => ({ track, label: byId.get(track.id)! }))
-    .sort((a, b) => a.label.candidate.priority - b.label.candidate.priority)
-    .slice(0, max);
   const fade = Math.round(info.frameRate * 0.4);
   // The pictures of a design's picture fields, read once per folder.
   const pictureFolders: Record<string, string> = {};
@@ -321,5 +348,5 @@ export async function autoLabels(mapId: string, options: AutoLabelOptions = {}):
     if (cancelled || total.labels < labels.length) await callHost("finishLabels").catch(() => undefined);
   }
   lap("host");
-  return { candidates: prepared.length, ...total, planned: labels.length, cancelled, longestCallMs: Math.round(longestCallMs), seconds: (performance.now() - started) / 1000, timings };
+  return { candidates: candidatesCount, ...total, planned: labels.length, cancelled, longestCallMs: Math.round(longestCallMs), seconds: (performance.now() - started) / 1000, timings };
 }

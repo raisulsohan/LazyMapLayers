@@ -11,7 +11,7 @@ import { searchOnline } from "../data/geocode.ts";
 import { NOMINATIM_CREDIT } from "../../core/search/geocode.ts";
 import { log, panelVersion } from "../store.ts";
 import { compView } from "../preview.ts";
-import { addPinAt, fail, goToResult, highlights, historySearch, selected, toggleCountryHighlight, toggleDistrictById, toggleHistoryHighlight, toggleProvinceById } from "../store.ts";
+import { addPinAt, addSearchResultShape, fail, goToResult, highlights, historySearch, selected, toggleCountryHighlight, toggleDistrictById, toggleHistoryHighlight, toggleProvinceById } from "../store.ts";
 import type { HistoryTarget } from "../../core/history/historyFind.ts";
 
 /** A shape or a power of the year on the map as a search result: it frames its lands when chosen. */
@@ -126,98 +126,47 @@ export function SearchBar() {
       {open && query.trim().length >= 2 && (
         <div class="search-results">
           {results.length === 0 && !online?.length && <div class="search-empty">No place with that name in the offline list. Try the English or the local spelling, or search OpenStreetMap below.</div>}
-          {results.map((r, i) => (
-            <div key={r.id} class={`search-result ${i === active ? "active" : ""}`} onMouseDown={() => choose(r)} onMouseEnter={() => setActive(i)}>
-              <Icon name={r.kind === "history" ? "borders" : r.kind === "country" ? "globe" : r.kind === "province" || r.kind === "district" ? "borders" : r.kind === "coordinates" ? "target" : r.kind === "nature" ? (/^(Ocean|Sea|Lake|River|Waterfall)/.test(r.detail) ? "wave" : "mountain") : "pin"} size={13} />
-              <span class="search-name">
-                {r.name}
-                {r.matched && <span class="muted"> · {r.matched}</span>}
-              </span>
-              <span class="muted search-detail">{r.detail}</span>
-              {r.kind === "country" && r.code && (
-                <span
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                >
-                  <IconButton
-                    icon="highlight"
-                    size={12}
-                    class="flat"
-                    active={highlights.value.some((h) => h.code === r.code)}
-                    title="Highlight this country (again to remove)"
-                    onClick={() => toggleCountryHighlight(r.code!, r.name)}
-                  />
+          {results.map((r, i) => {
+            const stop = (e: MouseEvent) => {
+              e.stopPropagation();
+              e.preventDefault();
+            };
+            const shapeTarget =
+              (r.kind === "country" && r.code) || ((r.kind === "province" || r.kind === "district") && r.adm1 && r.code) || (r.kind === "history" && r.adm1 && past.current.has(r.adm1));
+            const shapePolygons = r.kind === "history" && r.adm1 ? past.current.get(r.adm1)?.polygons : undefined;
+            const highlightBtn =
+              r.kind === "country" && r.code ? (
+                <IconButton icon="highlight" size={12} class="flat" active={highlights.value.some((h) => h.code === r.code)} title="Highlight / select this country (does not move preview)" onClick={() => toggleCountryHighlight(r.code!, r.name)} />
+              ) : r.kind === "history" && r.adm1 && past.current.has(r.adm1) ? (
+                <IconButton icon="highlight" size={12} class="flat" id={`highlight-${r.adm1}`} active={highlights.value.some((h) => h.code === `area:${r.adm1}`)} title="Highlight this (does not move preview)" onClick={() => toggleHistoryHighlight(past.current.get(r.adm1!)!)} />
+              ) : r.kind === "district" && r.adm1 && r.code ? (
+                <IconButton icon="highlight" size={12} class="flat" id={`highlight-${r.adm1}`} active={highlights.value.some((h) => h.code === `area:${r.adm1}`)} title="Highlight this district (does not move preview)" onClick={() => toggleDistrictById(r.code!, r.adm1!)} />
+              ) : r.kind === "province" && r.adm1 && r.code ? (
+                <IconButton icon="highlight" size={12} class="flat" id={`highlight-${r.adm1}`} active={highlights.value.some((h) => h.code === `area:${r.adm1}`)} title="Highlight this province / territory (does not move preview)" onClick={() => toggleProvinceById(r.code!, r.adm1!)} />
+              ) : null;
+            return (
+              <div key={r.id} class={`search-result ${i === active ? "active" : ""}`} onMouseDown={() => choose(r)} onMouseEnter={() => setActive(i)}>
+                <Icon name={r.kind === "history" ? "borders" : r.kind === "country" ? "globe" : r.kind === "province" || r.kind === "district" ? "borders" : r.kind === "coordinates" ? "target" : r.kind === "nature" ? (/^(Ocean|Sea|Lake|River|Waterfall)/.test(r.detail) ? "wave" : "mountain") : "pin"} size={13} />
+                <span class="search-name">
+                  {r.name}
+                  {r.matched && <span class="muted"> · {r.matched}</span>}
                 </span>
-              )}
-              {r.kind === "history" && r.adm1 && past.current.has(r.adm1) && (
-                <span
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                >
-                  <IconButton
-                    icon="highlight"
-                    size={12}
-                    class="flat"
-                    id={`highlight-${r.adm1}`}
-                    active={highlights.value.some((h) => h.code === `area:${r.adm1}`)}
-                    title="Highlight this (again to remove)"
-                    onClick={() => toggleHistoryHighlight(past.current.get(r.adm1!)!)}
-                  />
-                </span>
-              )}
-              {r.kind === "district" && r.adm1 && r.code && (
-                <span
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                >
-                  <IconButton
-                    icon="highlight"
-                    size={12}
-                    class="flat"
-                    id={`highlight-${r.adm1}`}
-                    active={highlights.value.some((h) => h.code === `area:${r.adm1}`)}
-                    title="Highlight this district (again to remove)"
-                    onClick={() => toggleDistrictById(r.code!, r.adm1!)}
-                  />
-                </span>
-              )}
-              {r.kind === "province" && r.adm1 && r.code && (
-                <span
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                >
-                  <IconButton
-                    icon="highlight"
-                    size={12}
-                    class="flat"
-                    id={`highlight-${r.adm1}`}
-                    active={highlights.value.some((h) => h.code === `area:${r.adm1}`)}
-                    title="Highlight this province (again to remove)"
-                    onClick={() => toggleProvinceById(r.code!, r.adm1!)}
-                  />
-                </span>
-              )}
-              {selected.value && (
-                // The row acts on mouse down; the pin button must not trigger it.
-                <span
-                  onMouseDown={(e) => {
-                    e.stopPropagation();
-                    e.preventDefault();
-                  }}
-                >
-                  <IconButton icon="pin" size={12} class="flat" title="Add a pin here" onClick={() => void addPinAt({ lat: r.lat, lng: r.lng })} />
-                </span>
-              )}
-            </div>
-          ))}
+                <span class="muted search-detail">{r.detail}</span>
+                {highlightBtn && <span onMouseDown={stop}>{highlightBtn}</span>}
+                {selected.value && shapeTarget && (
+                  <span onMouseDown={stop}>
+                    <IconButton icon="borders" size={12} class="flat" title="Add as editable shape layer (without moving preview)" onClick={() => void addSearchResultShape(r, shapePolygons)} />
+                  </span>
+                )}
+                {selected.value && (
+                  // The row acts on mouse down; the pin button must not trigger it.
+                  <span onMouseDown={stop}>
+                    <IconButton icon="pin" size={12} class="flat" title="Add a pin here" onClick={() => void addPinAt({ lat: r.lat, lng: r.lng })} />
+                  </span>
+                )}
+              </div>
+            );
+          })}
           {(online ?? []).map((r, n) => {
             const i = results.length + n;
             return (

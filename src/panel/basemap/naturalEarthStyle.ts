@@ -9,6 +9,7 @@ import { HEAT_CODE, heatColorStops, heatFeatures, type HeatSetting } from "../..
 import { provincesOf } from "../data/admin1.ts";
 import { districtsOf } from "../data/districts.ts";
 import { areaIdOf, isAreaCode, type Areas, type Highlight } from "../../core/style/highlights.ts";
+import { DEFAULT_LABEL_VISIBILITY, type LabelVisibility } from "../../core/style/labelVisibility.ts";
 import { themeById, type Theme } from "../../core/style/themes.ts";
 
 const group = (name: LayerGroup) => ({ "lml:group": name });
@@ -38,9 +39,10 @@ export const RELIEF_SOURCE = "lml-relief";
 
 export function naturalEarthStyle(
   pmtilesUrl: string,
-  options: { labels?: boolean; theme?: Theme; imagery?: WorldImagery; highlights?: Highlight[]; areas?: Areas; data?: DataFill | null; heat?: HeatSetting | null; countryHits?: boolean } = {}
+  options: { labels?: boolean; labelVisibility?: LabelVisibility; theme?: Theme; imagery?: WorldImagery; highlights?: Highlight[]; areas?: Areas; data?: DataFill | null; heat?: HeatSetting | null; countryHits?: boolean } = {}
 ): StyleSpecification {
   const labels = options.labels ?? true;
+  const vis = options.labelVisibility ?? DEFAULT_LABEL_VISIBILITY;
   const t = options.theme ?? themeById(null);
   const source = NATURAL_EARTH_SOURCE;
   const satelliteUrl = t.satellite ? options.imagery?.satelliteUrl : undefined;
@@ -330,8 +332,91 @@ export function naturalEarthStyle(
   }
 
   if (labels) {
-    layers.push(
-      {
+    if (vis.roads) {
+      layers.push({
+        id: "ne-road-labels",
+        type: "symbol",
+        metadata: group("labels"),
+        source,
+        "source-layer": "roads",
+        minzoom: 6,
+        filter: ["has", "name"],
+        layout: {
+          "symbol-placement": "line",
+          "text-field": ["get", "name"],
+          "text-font": ["Segoe UI", "Arial"],
+          "text-size": 10,
+          "text-max-angle": 45
+        },
+        paint: { "text-color": t.text, "text-halo-color": t.halo, "text-halo-width": 1.3 }
+      });
+    }
+    if (vis.rivers) {
+      layers.push({
+        id: "ne-river-labels",
+        type: "symbol",
+        metadata: group("labels"),
+        source,
+        "source-layer": "rivers",
+        minzoom: 3.5,
+        filter: ["has", "name"],
+        layout: {
+          "symbol-placement": "line",
+          "text-field": ["get", "name"],
+          "text-font": ["Segoe UI", "Arial"],
+          "text-size": 10.5,
+          "text-max-angle": 45
+        },
+        paint: { "text-color": t.text, "text-halo-color": t.halo, "text-halo-width": 1.3 }
+      });
+    }
+    if (vis.lakes) {
+      layers.push({
+        id: "ne-lake-labels",
+        type: "symbol",
+        metadata: group("labels"),
+        source,
+        "source-layer": "lakes",
+        minzoom: 3,
+        filter: ["has", "name"],
+        layout: {
+          "text-field": ["get", "name"],
+          "text-font": ["Segoe UI", "Arial"],
+          "text-size": 11,
+          "text-max-width": 8
+        },
+        paint: { "text-color": t.text, "text-halo-color": t.halo, "text-halo-width": 1.4 }
+      });
+    }
+
+    const zoomFilter: unknown = ["<=", ["coalesce", ["get", "min_zoom"], 10], ["+", ["zoom"], 1]];
+    const placeFilter: unknown | null =
+      vis.capitals && vis.cities
+        ? zoomFilter
+        : vis.capitals
+        ? ["all", zoomFilter, ["==", ["get", "adm0cap"], 1]]
+        : vis.cities
+        ? ["all", zoomFilter, ["!=", ["get", "adm0cap"], 1]]
+        : null;
+
+    if (vis.dots && placeFilter) {
+      layers.push({
+        id: "place-dots",
+        type: "circle",
+        metadata: group("labels"),
+        source,
+        "source-layer": "places",
+        filter: placeFilter as unknown as boolean,
+        paint: {
+          "circle-radius": ["case", ["==", ["get", "adm0cap"], 1], 4, 2.5],
+          "circle-color": t.text,
+          "circle-stroke-color": t.halo,
+          "circle-stroke-width": 1.2
+        }
+      } as LayerSpecification);
+    }
+    if (vis.countries) {
+      layers.push({
         id: "country-labels",
         type: "symbol",
         metadata: group("labels"),
@@ -346,14 +431,16 @@ export function naturalEarthStyle(
           "text-max-width": 8
         },
         paint: { "text-color": t.textCountry, "text-halo-color": t.halo, "text-halo-width": 1.4 }
-      },
-      {
+      });
+    }
+    if (placeFilter) {
+      layers.push({
         id: "place-labels",
         type: "symbol",
         metadata: group("labels"),
         source,
         "source-layer": "places",
-        filter: ["<=", ["coalesce", ["get", "min_zoom"], 10], ["+", ["zoom"], 1]],
+        filter: placeFilter as unknown as boolean,
         layout: {
           "text-field": ["coalesce", ["get", "name_en"], ["get", "name"]],
           "text-font": ["Segoe UI", "Arial"],
@@ -363,8 +450,8 @@ export function naturalEarthStyle(
           "text-max-width": 8
         },
         paint: { "text-color": t.text, "text-halo-color": t.halo, "text-halo-width": 1.4 }
-      }
-    );
+      });
+    }
   }
 
   return {

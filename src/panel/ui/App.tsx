@@ -11,6 +11,7 @@ import {
   basemap,
   busy,
   exactLook,
+  featureSheetOpen,
   flightSeconds,
   flyHere,
   hostInfo,
@@ -137,6 +138,15 @@ function ToolRow(): JSX.Element {
             disabled: busy.value,
             on: armed === "highlight",
             onClick: () => armTool("highlight")
+          },
+          {
+            id: "tool-features",
+            icon: "list",
+            label: "Select countries / territories…",
+            title: "Browse and tick any countries, provinces, overseas territories or imported shapes (even off-screen), then add Shape layers, Highlights, or Labels for only those in one click.",
+            disabled: off,
+            on: featureSheetOpen.value,
+            onClick: () => (featureSheetOpen.value = !featureSheetOpen.value)
           },
           {
             id: "tool-attach",

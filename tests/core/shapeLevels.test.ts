@@ -19,14 +19,14 @@ const square = (size: number, steps: number): number[][] => {
   return ring;
 };
 
-test("a levelled path carries both point sets and switches on the map's zoom", () => {
+test("a levelled path carries both point sets and allocates only the active zoom level", () => {
   const coarse = shapeRings([[square(1, 8)]])[0];
   const fine = shapeRings([[square(1, 32)]])[0];
   const code = lodPathExpression(coarse, fine, 5.5);
   assert.ok(code.startsWith("// LazyMapLayers shape (generated, two levels of detail)"));
   assert.ok(code.includes("var coarse = ["), "the coarse points are baked");
   assert.ok(code.includes("var fine = ["), "the fine points are baked");
-  assert.ok(code.includes("if (lmlView.zoom >= 5.5) pts = fine;"), "the switch reads the map's zoom");
+  assert.ok(code.includes("if (lmlView.zoom >= 5.5)"), "the switch reads the map's zoom");
   assert.ok(code.includes("createPath(out, [], [], true);"), "a shape ring is closed");
   // ES3 for the Legacy engine: no let, const, arrows or template strings.
   assert.ok(!/\b(let|const)\b|=>|`/.test(code.split("\n").slice(1).join("\n")));

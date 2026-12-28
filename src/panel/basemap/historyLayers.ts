@@ -47,7 +47,8 @@ export const historyLayerId = (base: string, year: number) => `${base}@${year}`;
  * years, land nobody held is filled with plain land, so a later year covers an earlier empire that
  * fell, and the borders draw-on is not offered (each year's borders cross-fade instead).
  */
-export function withHistory(style: StyleSpecification, loadedYears: LoadedYear[], theme: Theme, options: { labels: boolean; satellite: boolean }): StyleSpecification {
+export function withHistory(style: StyleSpecification, loadedYears: LoadedYear[], theme: Theme, options: { labels: boolean; countries?: boolean; satellite: boolean }): StyleSpecification {
+  const showNames = options.labels && options.countries !== false;
   const palette = historyPalette(theme);
   const several = loadedYears.length > 1;
   const full = options.satellite ? 0.45 : 1;
@@ -83,7 +84,7 @@ export function withHistory(style: StyleSpecification, loadedYears: LoadedYear[]
         ]
       }
     };
-    if (options.labels) sources[labels] = { type: "geojson", data: historyLabels(loaded) };
+    if (showNames) sources[labels] = { type: "geojson", data: historyLabels(loaded) };
     fills.push({ id: id("history-fill"), type: "fill", metadata: group("land"), source: shapes, paint: { "fill-color": ["get", "color"], "fill-opacity": fade(full * shown), "fill-antialias": true } } as unknown as LayerSpecification);
     lines.push({
       id: id("history-within"),
@@ -104,7 +105,7 @@ export function withHistory(style: StyleSpecification, loadedYears: LoadedYear[]
       layout: { "line-join": "round" },
       paint: { "line-color": theme.border, "line-opacity": betweenOpacity * shown, "line-width": width }
     } as unknown as LayerSpecification);
-    names.push({
+    if (showNames) names.push({
       id: id("history-labels"),
       type: "symbol",
       metadata: group("labels"),
@@ -126,14 +127,20 @@ export function withHistory(style: StyleSpecification, loadedYears: LoadedYear[]
   const sea = { id: "history-sea", type: "fill", metadata: group("water"), source: NATURAL_EARTH_SOURCE, "source-layer": "ocean", paint: { "fill-color": theme.ocean, "fill-antialias": true } } as unknown as LayerSpecification;
 
   const layers: LayerSpecification[] = [];
+  const hadCountryLabels = style.layers.some((l) => l.id === "country-labels");
+  let insertedNames = false;
   for (const layer of style.layers) {
     if (layer.id === BORDERS_DRAW_LAYER_ID) layers.push(...lines);
-    else if (layer.id === "country-labels" && options.labels) layers.push(...names);
+    else if (layer.id === "country-labels" && showNames) {
+      layers.push(...names);
+      insertedNames = true;
+    }
     if (REPLACED.has(layer.id)) continue;
     layers.push(layer);
     // The fills sit on the land (over a satellite picture, on the picture), and the sea over them.
     if (layer.id === (options.satellite ? "satellite" : "land")) layers.push(...fills, ...(options.satellite ? [] : [sea]));
   }
+  if (showNames && !hadCountryLabels && !insertedNames) layers.push(...names);
   const animation: HistoryAnimation | null = several ? { years: loadedYears.map((l) => l.year.year), fill: full, within: withinOpacity, between: betweenOpacity } : null;
   return { ...style, sources, layers, ...(animation ? { metadata: { ...(style.metadata as object), [HISTORY_METADATA_KEY]: animation } } : {}) };
 }

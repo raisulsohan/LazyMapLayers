@@ -173,10 +173,32 @@ LML.api.applyShots = function (args) {
             if (!track || !track.times.length) continue;
             prop.setValuesAtTimes(track.times, track.values);
             written += track.times.length;
-            for (var h = 0; h < baked.holdTimes.length; h++) {
-                var index = prop.nearestKeyIndex(baked.holdTimes[h]);
-                if (Math.abs(prop.keyTime(index) - baked.holdTimes[h]) > eps) continue;
-                prop.setInterpolationTypeAtKey(index, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.HOLD);
+            var eases = track.eases;
+            if (eases && eases.length === track.times.length) {
+                for (var k = 0; k < eases.length; k++) {
+                    var ke = eases[k];
+                    var keyIndex = k + 1;
+                    if (ke.inType === "bezier" || ke.outType === "bezier") {
+                        var inEase = [new KeyframeEase(ke.inType === "bezier" ? ke.inSpeed : 0, ke.inType === "bezier" ? ke.inInfluence : 33.33)];
+                        var outEase = [new KeyframeEase(ke.outType === "bezier" ? ke.outSpeed : 0, ke.outType === "bezier" ? ke.outInfluence : 33.33)];
+                        try { prop.setTemporalContinuousAtKey(keyIndex, false); } catch (e0) {}
+                        try { prop.setTemporalAutoBezierAtKey(keyIndex, false); } catch (e1) {}
+                        prop.setTemporalEaseAtKey(keyIndex, inEase, outEase);
+                        if (ke.inType !== "bezier" || ke.outType !== "bezier") {
+                            var inInterp = ke.inType === "bezier" ? KeyframeInterpolationType.BEZIER : KeyframeInterpolationType.LINEAR;
+                            var outInterp = ke.outType === "hold" ? KeyframeInterpolationType.HOLD : (ke.outType === "bezier" ? KeyframeInterpolationType.BEZIER : KeyframeInterpolationType.LINEAR);
+                            prop.setInterpolationTypeAtKey(keyIndex, inInterp, outInterp);
+                        }
+                    } else if (ke.outType === "hold") {
+                        prop.setInterpolationTypeAtKey(keyIndex, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.HOLD);
+                    }
+                }
+            } else {
+                for (var h = 0; h < baked.holdTimes.length; h++) {
+                    var index = prop.nearestKeyIndex(baked.holdTimes[h]);
+                    if (Math.abs(prop.keyTime(index) - baked.holdTimes[h]) > eps) continue;
+                    prop.setInterpolationTypeAtKey(index, KeyframeInterpolationType.LINEAR, KeyframeInterpolationType.HOLD);
+                }
             }
         }
         LML.shots.removeMarkers(layer);

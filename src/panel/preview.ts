@@ -19,7 +19,7 @@ import type { ThemeLike } from "../core/style/themes.ts";
 import type { DataFill } from "../core/style/dataFill.ts";
 import type { HeatSetting } from "../core/style/heat.ts";
 import type { OwnImagery } from "../core/style/ownImagery.ts";
-import { applyLookDetails, normaliseDetails, type LookDetails } from "../core/style/lookDetails.ts";
+import { applyLookDetails, normaliseDetails, resolvedLabelVisibility, type LookDetails } from "../core/style/lookDetails.ts";
 import { scaleStyleSizes } from "../core/style/scaleStyle.ts";
 import type { TerrainSetting } from "../core/style/terrain.ts";
 import { COUNTRY_HIT_LAYER } from "./basemap/naturalEarthStyle.ts";
@@ -129,7 +129,33 @@ export function previewStyle(source: BasemapSource, projection: MapProjection, l
   if (!isInCep()) return withImportOverlay(BLANK_STYLE);
   const usable: BasemapSource = regionNames(source).every((name) => fs().existsSync(regionArchivePath(name))) ? source : { kind: "world" };
   detailShown = previewDetail(usable);
-  const style = scaleStyleSizes(applyLookDetails(basemapStyle(usable, { labels: true, projection, viewport: comp, theme: look.theme, relief: look.relief, highlights: look.highlights, areas: look.areas, data: look.data, heat: look.heat, countryHits: true, own: look.own, sky: look.sky, terrain: look.terrain, history: look.history, onDemand: detailShown !== "installed", streets: detailShown === "full" }), normaliseDetails(look.details)), sizeFactor(), (layer) => layer.metadata?.["lml:group"] === "highlight");
+  const details = normaliseDetails(look.details);
+  const style = scaleStyleSizes(
+    applyLookDetails(
+      basemapStyle(usable, {
+        labels: true,
+        labelVisibility: resolvedLabelVisibility(details),
+        projection,
+        viewport: comp,
+        theme: look.theme,
+        relief: look.relief,
+        highlights: look.highlights,
+        areas: look.areas,
+        data: look.data,
+        heat: look.heat,
+        countryHits: true,
+        own: look.own,
+        sky: look.sky,
+        terrain: look.terrain,
+        history: look.history,
+        onDemand: detailShown !== "installed",
+        streets: detailShown === "full"
+      }),
+      details
+    ),
+    sizeFactor(),
+    (layer) => layer.metadata?.["lml:group"] === "highlight"
+  );
   return withImportOverlay(style);
 }
 

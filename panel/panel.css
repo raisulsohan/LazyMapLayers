@@ -1373,3 +1373,91 @@ select.compact {
 .self-test-mark.fail {
   color: var(--bad);
 }
+
+/* Label Visibility inside Look > Details */
+.label-vis {
+  margin-top: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--well);
+}
+
+.label-vis-fold {
+  padding: 4px 6px;
+  border-bottom: none;
+  border-radius: var(--radius);
+}
+
+.label-vis-fold.open {
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.label-vis-fold .fold-summary {
+  text-align: right;
+  font-size: 10.5px;
+}
+
+.label-vis-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+}
+
+.label-vis-actions {
+  gap: 4px;
+}
+
+.label-vis-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.label-vis-group {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.label-vis-group-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 3px;
+}
+
+.label-vis-chevron {
+  padding: 2px;
+}
+
+.label-vis-master {
+  font-weight: 600;
+  min-width: 0;
+}
+
+.label-vis-master span,
+.label-vis-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.label-vis-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.label-vis-children {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  gap: 3px 8px;
+  padding: 3px 6px 5px 22px;
+  border-top: 1px solid var(--line);
+}
+
+.label-vis-item {
+  min-width: 0;
+  font-size: 10.5px;
+}

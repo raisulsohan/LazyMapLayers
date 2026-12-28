@@ -33,7 +33,7 @@ import { safeRegionName } from "../regions.ts";
 import { signal } from "@preact/signals";
 import { THEMES, type Theme } from "../../core/style/themes.ts";
 import { hasImagery, IMAGERY_INFO } from "../imagery/packs.ts";
-import { addHighlightShape, attachRotate, attachScale, changeHighlightLayers, detachSelected, districtPrompt, downloadDistricts, highlightLayers, highlightLevel, listDistrictSets, refreshSelection, removeDistrictSet, selection, shapeDrawOn } from "../store.ts";
+import { addAllHighlightShapes, addHighlightShape, attachRotate, attachScale, changeHighlightLayers, clearHighlights, detachSelected, districtPrompt, downloadDistricts, highlightLayers, highlightLevel, labelSelectedHighlights, listDistrictSets, refreshSelection, removeDistrictSet, selection, shapeDrawOn } from "../store.ts";
 import { hasZone, KEEP_OUT_PRESETS } from "../../core/labels/keepOut.ts";
 import { OSM_KINDS, type OsmKind } from "../../core/data/overpass.ts";
 import { dataFillColors, DEFAULT_EXTRUDE_KM } from "../../core/style/dataFill.ts";
@@ -48,7 +48,7 @@ import { isCategoryColumn } from "../../core/data/dataTable.ts";
 import { describeSeries, readSeries } from "../../core/data/series.ts";
 import { addDataBubbles, addDataChart, addDataCopies, addDataHeat, addDataLegend, addDataShapes, addDataSpikes, addDataValues, chartBars, chartCorner, removeDataChart, shapeFillMost, shapeStrokeMost, shapesByValue, applyDataFill, bubbleColoured, bubbleSize, changeHeatRadius, copiesByValue, heat, heatRadius, removeDataBubbles, removeDataHeat, removeDataSpikes, removeDataValues, spikeColoured, spikeHeight, valuesWithNames, changeDataFill, changeDataLevel, clearDataFill, countryChoices, type DataLevelChoice, dataCountry, dataFill, dataKeyColumn, dataLevel, dataMessage, dataMethod, dataOpacity, dataRamp, dataSheetOpen, dataSteps, dataTable, dataValueColumn, legendCorner, removeDataLegend } from "../store.ts";
 import { addCircleArea, combineKm, findOsm, growHighlights, mergeHighlights, osmKindId, osmMessage, osmSheetOpen, osmText } from "../store.ts";
-import { featureCountry, featureFilterText, featurePicks, featureScope, featureSheetOpen, featureSort, featureText, featureView, goToFeature, highlightPickedFeatures, mergePickedFeatures, pickEveryFeature, shapePickedFeatures, toggleFeaturePick } from "../store.ts";
+import { featureCountry, featureFilterText, featurePicks, featureScope, featureSheetOpen, featureSort, featureText, featureView, goToFeature, highlightPickedFeatures, labelPickedFeatures, mergePickedFeatures, pickEveryFeature, shapePickedFeatures, toggleFeaturePick } from "../store.ts";
 import { buildSatelliteArea, changeSatelliteSheet, satelliteSheet } from "../store.ts";
 import { bordersOfPicked, connectPickedFeatures, countPointsInPicked, cutPickedFeatures, explodePickedFeatures, meshFromFirst, meshNeighbours } from "../store.ts";
 import { pickTableToWatch, stopWatchingTable, watchedTable } from "../store.ts";
@@ -70,8 +70,17 @@ import { HISTORY_PACK } from "../../core/history/packInfo.ts";
 import { changeLayerStyle, changeSky, changeTerrain, currentLayerStyle, downloadImageryPack, groundAtCentre, imageryVersion, layerStyleFollowsLook, openTerrainSheet, pickUpLayerStyle, skyOn, terrain, terrainPacks, TERRAIN_DETAIL_ZOOMS } from "../store.ts";
 import { DEFAULT_SHADE, MAX_HEIGHT } from "../../core/style/terrain.ts";
 import { areaCode, changeRelief, changeTheme, drawImportedLine, fitLine, highlights, importSheetOpen, imported, pinImportedPlaces, reliefOn, selected, setHighlights, themeId, toggleAreaHighlight } from "../store.ts";
-import { changeLookDetails, lookDetails } from "../store.ts";
+import { applyLabelVisibilityPreset, changeLookDetails, hideAllBasemapLabels, labelVisibility, lookDetails, resetBasemapLabelVisibility, showAllBasemapLabels, toggleLabelCategory, toggleLabelGroup } from "../store.ts";
 import type { LabelDensity } from "../../core/style/lookDetails.ts";
+import {
+  describeLabelVisibility,
+  groupCheckState,
+  LABEL_GROUPS,
+  LABEL_PRESETS,
+  presetOfLabelVisibility,
+  type LabelGroupId,
+  type LabelPresetId
+} from "../../core/style/labelVisibility.ts";
 import { routeArrow, routeCamera, routeComet, routeDashed, routeFollow, routeRig, type RouteFollow } from "../store.ts";
 import { addRouteShot } from "../shots/shotsStore.ts";
 import { ROAD_MODES } from "../../core/routing/profiles.ts";
@@ -90,7 +99,152 @@ const FOLLOW_CHOICES: { id: RouteFollow; name: string; hint: string }[] = [
           : "Follows streets, footpaths and steps, one-way streets walked both ways. The roads come from OpenStreetMap and stay on this computer."
   }))
 ];
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { Icon } from "./icons.tsx";
+
+const labelVisOpen = signal(false);
+const labelVisGroupsOpen = signal<Record<LabelGroupId, boolean>>({
+  political: true,
+  settlements: true,
+  transportation: false,
+  water: false,
+  natural: false,
+  other: false
+});
+
+function TriCheckbox(props: { checked: boolean; indeterminate: boolean; disabled?: boolean; dataId: string; title?: string; onChange: (checked: boolean) => void }): JSX.Element {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = props.indeterminate;
+  }, [props.indeterminate, props.checked]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      data-id={props.dataId}
+      checked={props.checked}
+      disabled={props.disabled}
+      title={props.title}
+      onChange={(e) => props.onChange((e.target as HTMLInputElement).checked)}
+    />
+  );
+}
+
+function LabelVisibilitySection(): JSX.Element {
+  const open = labelVisOpen.value;
+  const vis = labelVisibility.value;
+  const preset = presetOfLabelVisibility(vis);
+  const summary = describeLabelVisibility(vis);
+  const toggleGroupOpen = (id: LabelGroupId) => {
+    labelVisGroupsOpen.value = { ...labelVisGroupsOpen.value, [id]: !labelVisGroupsOpen.value[id] };
+  };
+
+  return (
+    <div class="label-vis" data-id="label-visibility">
+      <button
+        type="button"
+        class={`fold label-vis-fold ${open ? "open" : ""}`}
+        data-id="label-vis-fold"
+        aria-expanded={open}
+        title="Show or hide specific geographical label categories in the basemap without affecting Auto labels or After Effects text layers"
+        onClick={() => (labelVisOpen.value = !open)}
+      >
+        <Icon name={open ? "chevronDown" : "chevronRight"} size={11} />
+        <span class="fold-title">Label Visibility</span>
+        <span class="fold-summary">{summary}</span>
+      </button>
+      <div class="label-vis-body" hidden={!open}>
+        <div class="sheet-row import-row">
+          <label class="num-field grow" title="Quick preset for basemap label categories">
+            <span>Preset</span>
+            <select
+              data-id="label-vis-preset"
+              value={preset}
+              disabled={busy.value}
+              onChange={(e) => {
+                const value = (e.target as HTMLSelectElement).value;
+                if (value !== "custom") void applyLabelVisibilityPreset(value as LabelPresetId);
+              }}
+            >
+              {LABEL_PRESETS.map((p) => (
+                <option key={p.id} value={p.id} title={p.tooltip}>
+                  {p.label}
+                </option>
+              ))}
+              {preset === "custom" && (
+                <option value="custom" disabled>
+                  Custom
+                </option>
+              )}
+            </select>
+          </label>
+        </div>
+        <div class="sheet-row label-vis-actions">
+          <button type="button" class="small-button" data-id="label-vis-show-all" disabled={busy.value} title="Enable every supported basemap label category" onClick={() => void showAllBasemapLabels()}>
+            Show All
+          </button>
+          <button type="button" class="small-button" data-id="label-vis-hide-all" disabled={busy.value} title="Hide all basemap labels and settlement dots" onClick={() => void hideAllBasemapLabels()}>
+            Hide All
+          </button>
+          <button type="button" class="small-button" data-id="label-vis-reset" disabled={busy.value} title="Restore default plugin label visibility" onClick={() => void resetBasemapLabelVisibility()}>
+            Reset to Default
+          </button>
+        </div>
+        <div class="label-vis-groups">
+          {LABEL_GROUPS.map((group) => {
+            const state = groupCheckState(vis, group.id);
+            const groupOpen = labelVisGroupsOpen.value[group.id];
+            const enabledCount = group.categories.filter((c) => vis[c.id]).length;
+            return (
+              <div key={group.id} class="label-vis-group" data-id={`label-vis-group-box-${group.id}`}>
+                <div class="label-vis-group-head" title={group.tooltip}>
+                  <button
+                    type="button"
+                    class="icon-button flat label-vis-chevron"
+                    data-id={`label-vis-group-fold-${group.id}`}
+                    aria-expanded={groupOpen}
+                    aria-label={`${groupOpen ? "Collapse" : "Expand"} ${group.label}`}
+                    onClick={() => toggleGroupOpen(group.id)}
+                  >
+                    <Icon name={groupOpen ? "chevronDown" : "chevronRight"} size={10} />
+                  </button>
+                  <label class="check grow label-vis-master">
+                    <TriCheckbox
+                      checked={state === "all"}
+                      indeterminate={state === "some"}
+                      disabled={busy.value}
+                      dataId={`label-vis-group-${group.id}`}
+                      title={`Toggle all ${group.label.toLowerCase()} labels`}
+                      onChange={(checked) => void toggleLabelGroup(group.id, checked)}
+                    />
+                    <span>{group.label}</span>
+                  </label>
+                  <span class="muted small label-vis-count">
+                    {enabledCount}/{group.categories.length}
+                  </span>
+                </div>
+                <div class="label-vis-children" hidden={!groupOpen}>
+                  {group.categories.map((cat) => (
+                    <label key={cat.id} class="check label-vis-item" title={cat.tooltip}>
+                      <input
+                        type="checkbox"
+                        data-id={`label-vis-${cat.id}`}
+                        checked={vis[cat.id]}
+                        disabled={busy.value}
+                        onChange={(e) => void toggleLabelCategory(cat.id, (e.target as HTMLInputElement).checked)}
+                      />
+                      <span>{cat.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export const labelsSheetOpen = signal(false);
 export const lookSheetOpen = signal(false);
@@ -226,6 +380,7 @@ export function LookSheetView(): JSX.Element | null {
           </select>
         </label>
       </div>
+      <LabelVisibilitySection />
       <div class="sheet-row">
         <button class="small-button" data-id="look-from-picture" disabled={busy.value} title="Takes the colours of a picture - a still from your film - and makes a map look of them" onClick={() => document.querySelector<HTMLInputElement>('input[data-id="look-picture-file"]')?.click()}>
           From a picture
@@ -1364,6 +1519,9 @@ export function FeatureSheetView(): JSX.Element | null {
         <button class="small-button" data-id="feature-shapes" disabled={busy.value || !picks.length} title="Every ticked feature as its own editable shape layer with real paths that follow the map" onClick={() => void shapePickedFeatures()}>
           Shape layers
         </button>
+        <button class="small-button" data-id="feature-labels" disabled={busy.value || !picks.length} title="Creates editable After Effects text labels ONLY for the ticked features" onClick={() => void labelPickedFeatures()}>
+          Label
+        </button>
         <button class="small-button" data-id="feature-merge" disabled={busy.value || picks.length < 2} title="One area out of every ticked feature, with the borders between the touching ones gone" onClick={() => void mergePickedFeatures()}>
           Merge
         </button>
@@ -1483,6 +1641,31 @@ export function HighlightSheetView(): JSX.Element | null {
           </button>
         </div>
       ))}
+      {list.length > 0 && (
+        <div class="sheet-row">
+          <button
+            class="small-button primary"
+            data-id="highlights-to-shapes"
+            disabled={busy.value}
+            title="Creates a separate editable After Effects shape layer for every selected country/area in one click"
+            onClick={() => void addAllHighlightShapes()}
+          >
+            Shape layers ({list.length})
+          </button>
+          <button
+            class="small-button"
+            data-id="highlights-to-labels"
+            disabled={busy.value}
+            title="Places editable text labels ONLY for these selected countries/areas — no other countries or cities are added"
+            onClick={() => void labelSelectedHighlights()}
+          >
+            Label selected ({list.length})
+          </button>
+          <button class="small-button" data-id="highlights-clear" disabled={busy.value} title="Clear all selected highlights" onClick={() => void clearHighlights()}>
+            Clear
+          </button>
+        </div>
+      )}
       {list.length > 0 && (
         <label class="check" title="A shape layer's outline draws on with Trim Paths over four seconds from the current time.">
           <input type="checkbox" data-id="shape-draw-on" checked={shapeDrawOn.value} onChange={(e) => (shapeDrawOn.value = (e.target as HTMLInputElement).checked)} />
@@ -1842,6 +2025,17 @@ export function LabelsSheetView(): JSX.Element | null {
           }}
         >
           Place labels
+        </button>
+        <button
+          data-id="place-selected-labels"
+          disabled={busy.value || highlights.value.length === 0}
+          onClick={() => {
+            labelsSheetOpen.value = false;
+            void labelSelectedHighlights();
+          }}
+          title="Creates editable text labels ONLY for the countries/areas currently selected in Highlight — without adding any other countries or cities"
+        >
+          Label selected ({highlights.value.length})
         </button>
         <button
           data-id="keep-story-labels"

@@ -4,7 +4,7 @@
 // way as open paths. Fill and stroke are ordinary shape layer properties, so the layer can be styled
 // and animated in After Effects like any other.
 
-import { referenceOf, routePathExpression } from "./labelExpressions.ts";
+import { pathCreateBody, referenceOf, routePathExpression } from "./labelExpressions.ts";
 import { lineLengthKm, simplifyLine } from "../geo/simplify.ts";
 import { compTransformSource, projectionPrelude } from "./projectionExpression.ts";
 
@@ -13,10 +13,10 @@ export const SHAPE_MARKER = "// LazyMapLayers shape";
 export const SHAPE_EFFECTS = { map: "Map" } as const;
 
 /** Points a shape layer keeps across all its rings: every one is projected on every frame. */
-export const SHAPE_MAX_POINTS = 900;
+export const SHAPE_MAX_POINTS = 600;
 
 /** Paths a shape layer may hold: every ring is its own path with its own expression. */
-export const SHAPE_MAX_RINGS = 40;
+export const SHAPE_MAX_RINGS = 16;
 
 /**
  * The rings of polygons ([polygon][ring][lng, lat]) as point arrays for the path expressions:
@@ -78,7 +78,7 @@ export function shapeLineExpressions(lines: number[][][]): string[] {
 }
 
 /** Points the fine level of a shape layer keeps: only projected while the map is zoomed in. */
-export const SHAPE_FINE_POINTS = 3600;
+export const SHAPE_FINE_POINTS = 1800;
 /** Below this zoom the coarse outline draws; from it on, the fine one. */
 export const SHAPE_DETAIL_ZOOM = 5.5;
 
@@ -86,39 +86,25 @@ const num = (value: number) => (Number.isFinite(value) ? String(value) : "0");
 
 /**
  * A closed path with two levels of detail: the coarse points while the map is zoomed out, the
- * fine points once it is zoomed in past `switchZoom`. Only the level in use is projected, so the
- * fine outline costs nothing at world zooms, and the coarse points are a subset of the fine ones, so
- * the outline gains vertices at the switch and never jumps.
+ * fine points once it is zoomed in past `switchZoom`. Only the active level is allocated and
+ * projected on any frame, so the fine outline costs nothing at world zooms, and the coarse
+ * points are a subset of the fine ones, so the outline gains vertices at the switch and never jumps.
  */
 export function lodPathExpression(coarse: number[][], fine: number[][], switchZoom = SHAPE_DETAIL_ZOOM, marker = SHAPE_MARKER): string {
   const bake = (points: number[][]) => JSON.stringify(points.map((p) => p.map((v) => Math.round(v * 1e6) / 1e6)));
+  const hasElevation = coarse.some((p) => (p[2] ?? 0) !== 0 || (p[3] ?? 0) !== 0) || fine.some((p) => (p[2] ?? 0) !== 0 || (p[3] ?? 0) !== 0);
   return `${marker} (generated, two levels of detail)
 var map = effect("Map")(1);
-${projectionPrelude()}${compTransformSource()}var coarse = ${bake(coarse)};
-var fine = ${bake(fine)};
-var pts = coarse;
-if (lmlView.zoom >= ${num(switchZoom)}) pts = fine;
+${projectionPrelude()}${compTransformSource()}var pts = null;
+if (lmlView.zoom >= ${num(switchZoom)}) {
+  var fine = ${bake(fine)};
+  pts = fine;
+} else {
+  var coarse = ${bake(coarse)};
+  pts = coarse;
+}
 var ref = ${num(referenceOf(fine.concat(coarse)))};
-var projected = [], first = -1, i = 0;
-for (i = 0; i < pts.length; i++) {
-  projected.push(lmlProject(pts[i][0], pts[i][1], pts[i][2] + lmlGround(pts[i][3]), ref));
-  if (first < 0 && projected[i].visible) first = i;
-}
-var out = [], last = null, p = null;
-for (i = 0; i < pts.length; i++) {
-  if (first < 0) {
-    p = projected[0];
-  } else if (projected[i].visible) {
-    p = projected[i];
-  } else if (last === null) {
-    p = projected[first];
-  } else {
-    p = null;
-  }
-  if (p) last = lmlFromComp(lmlToComp([p.x, p.y]));
-  out.push(last);
-}
-createPath(out, [], [], true);`;
+${pathCreateBody(true, hasElevation)}`;
 }
 
 /**
