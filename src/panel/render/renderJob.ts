@@ -8,7 +8,7 @@ import { keyOf } from "../../core/render/frameKey.ts";
 import { HIGHLIGHT_PASS, PASS_INFO, highlightPassId, isHighlightPass, rendersFor, type HighlightPassId, type PassId, type RenderId } from "../../core/render/passes.ts";
 import { DATA_CODE, normaliseDataFill, type DataFill } from "../../core/style/dataFill.ts";
 import { HEAT_CODE, normaliseHeat, type HeatSetting } from "../../core/style/heat.ts";
-import { applyLookDetails, normaliseDetails, type LookDetails } from "../../core/style/lookDetails.ts";
+import { applyLookDetails, normaliseDetails, resolvedLabelVisibility, type LookDetails } from "../../core/style/lookDetails.ts";
 import { localPathOf, normaliseOwnImagery, type OwnImagery } from "../../core/style/ownImagery.ts";
 import { localStamp } from "../imagery/localTiles.ts";
 import { normaliseAreas, normaliseHighlights, type Areas, type Highlight } from "../../core/style/highlights.ts";
@@ -228,7 +228,33 @@ export async function runRenderJob(spec: RenderJobSpec, options: { signal?: Abor
     const pack = historyManifest()?.years.map((y) => y.year) ?? [];
     if (values.length && pack.length) historyYears = yearsForRange(pack, values.reduce((a, b) => Math.min(a, b)), values.reduce((a, b) => Math.max(a, b)));
   }
-  const styleWith = (onDemand: boolean, streets = true) => applyLookDetails(basemapStyle(spec.basemap, { labels: settings.labels, markers: spec.markers, projection: info.projection, animations: info.animations, viewport: { width: info.width, height: info.height }, theme: spec.theme, relief: spec.relief, highlights: normaliseHighlights(spec.highlights), areas: normaliseAreas(spec.areas, normaliseHighlights(spec.highlights)), data: normaliseDataFill(spec.dataFill), heat: normaliseHeat(spec.heat), own: normaliseOwnImagery(spec.own), sky: spec.sky, terrain, history, historyYears, onDemand, streets }), normaliseDetails(spec.lookDetails));
+  const details = normaliseDetails(spec.lookDetails);
+  const labelVisibility = resolvedLabelVisibility(details);
+  const styleWith = (onDemand: boolean, streets = true) =>
+    applyLookDetails(
+      basemapStyle(spec.basemap, {
+        labels: settings.labels,
+        labelVisibility,
+        markers: spec.markers,
+        projection: info.projection,
+        animations: info.animations,
+        viewport: { width: info.width, height: info.height },
+        theme: spec.theme,
+        relief: spec.relief,
+        highlights: normaliseHighlights(spec.highlights),
+        areas: normaliseAreas(spec.areas, normaliseHighlights(spec.highlights)),
+        data: normaliseDataFill(spec.dataFill),
+        heat: normaliseHeat(spec.heat),
+        own: normaliseOwnImagery(spec.own),
+        sky: spec.sky,
+        terrain,
+        history,
+        historyYears,
+        onDemand,
+        streets
+      }),
+      details
+    );
   // Street detail on demand (D101): core lists the tiles every frame draws past what is installed, the
   // missing ones are fetched, and a frame that still lacks any draws with what this computer holds:
   // the world's detail without the streets when that is here, else only what is installed.
@@ -322,7 +348,13 @@ export async function runRenderJob(spec: RenderJobSpec, options: { signal?: Abor
   const labelOf = (pass: PassId) => highlightPasses.find((p) => p.pass === pass)?.label ?? PASS_INFO[pass as keyof typeof PASS_INFO].label;
   // Without the highlights' layers, the polygons of highlighted areas, the provinces a data fill
   // colours and the points of a heat map, which only the highlight passes draw.
-  const styleKey = (s: StyleSpecification) => keyOf({ ...s, sources: Object.fromEntries(Object.entries(s.sources).filter(([id]) => id !== AREAS_SOURCE && id !== DATA_SOURCE && id !== HEAT_SOURCE)), layers: s.layers.filter((l) => layerGroup(l) !== "highlight") });
+  const styleKey = (s: StyleSpecification) =>
+    keyOf({
+      ...s,
+      sources: Object.fromEntries(Object.entries(s.sources).filter(([id]) => id !== AREAS_SOURCE && id !== DATA_SOURCE && id !== HEAT_SOURCE)),
+      layers: s.layers.filter((l) => layerGroup(l) !== "highlight"),
+      ...(settings.labels ? { labelVisibility } : {})
+    });
   const context: FrameKeyContext = {
     style: styleKey(style),
     data: dataFingerprint(spec.basemap, terrain, normaliseOwnImagery(spec.own)),

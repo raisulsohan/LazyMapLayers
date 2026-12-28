@@ -34,7 +34,17 @@ import { spikeSet } from "../core/style/spikes.ts";
 import { dataShapes, DEFAULT_DATA_SHAPES, MAX_DATA_SHAPES } from "../core/style/dataShapes.ts";
 import { formatValue } from "../core/style/valueScale.ts";
 import { DEFAULT_HEAT, describeHeat, heatPoints, normaliseHeat, type HeatSetting } from "../core/style/heat.ts";
-import { DEFAULT_DETAILS, normaliseDetails, type LookDetails } from "../core/style/lookDetails.ts";
+import { DEFAULT_DETAILS, normaliseDetails, resolvedLabelVisibility, type LookDetails } from "../core/style/lookDetails.ts";
+import {
+  DEFAULT_LABEL_VISIBILITY,
+  allLabelVisibility,
+  setGroupVisibility,
+  visibilityForPreset,
+  type LabelCategory,
+  type LabelGroupId,
+  type LabelPresetId,
+  type LabelVisibility
+} from "../core/style/labelVisibility.ts";
 import { countsRowsFromSouth, describeOwnImagery, imageryKind, localPathOf, normaliseOwnImagery, ownImageryFromWms, type OwnImagery } from "../core/style/ownImagery.ts";
 import { defaultFormat, wmsTemplateInfo, type WmsCapabilities } from "../core/imagery/wms.ts";
 import { inspectMbtiles, inspectTileFolder } from "./imagery/localTiles.ts";
@@ -64,7 +74,7 @@ import { buildGeoJson, type ExportLayer } from "../core/data/geoJsonExport.ts";
 import { countryOutline } from "./data/countries.ts";
 import { placeIndex, resetPlaceIndex } from "./data/worldLabels.ts";
 import { aboveCityZoom, buildWorldFlight } from "./demo/worldFlight.ts";
-import { autoLabels } from "./labels/autoLabels.ts";
+import { autoLabels, type AutoLabelTarget } from "./labels/autoLabels.ts";
 import { addCameraRig, addPin, attachLayers, createMapComp, detachLayers, flyTo, selectionInfo, setView, type SelectionInfo } from "./mapApi.ts";
 import { importFile } from "./data/importFile.ts";
 import { addCallout, addRoute, addRouteLine } from "./overlays/routeCallout.ts";
@@ -228,6 +238,8 @@ export const layerStyle = signal<LayerStyleOverride>(NO_OVERRIDE);
 export const lookOverride = signal<LookOverride>(NO_LOOK);
 /** The look's smaller details: how heavy its lines are, how wide its roads, how many names it draws. */
 export const lookDetails = signal<LookDetails>(DEFAULT_DETAILS);
+/** Which geographical label categories the basemap draws. */
+export const labelVisibility = computed(() => resolvedLabelVisibility(lookDetails.value));
 /** Tiles of the user's own over the map (an XYZ address or a PMTiles archive), or none. */
 export const ownImagery = signal<OwnImagery | null>(null);
 /** The address as typed, so a half-typed one is not lost. */
@@ -1323,6 +1335,103 @@ export const addHighlightShape = (highlight: Highlight) =>
     log(`"${highlight.name}" added as a shape layer (${made.rings} ${made.rings === 1 ? "path" : "paths"}, ${made.points} points)${drawn}. It follows the map; restyle it like any shape layer`, made.expressionErrors.length ? "fail" : "ok");
   });
 
+/** Creates a separate editable shape layer for each currently highlighted country or area. */
+export const addAllHighlightShapes = () =>
+  run("shape layers", async () => {
+    const list = await readMaps();
+    const entry = list.find((m) => m.mapId === selectedId.value);
+    const items = highlights.value;
+    if (!entry || !items.length) {
+      log(entry ? "select or highlight some countries first" : "create or select a map first", "muted");
+      return;
+    }
+    const stopper = new AbortController();
+    progress.value = { label: "Adding shape layers", done: 0, total: items.length, cancel: () => stopper.abort() };
+    let made = 0;
+    const missing: string[] = [];
+    try {
+      for (const h of items) {
+        if (stopper.signal.aborted) break;
+        const polygons = outlineFor(h.code);
+        if (!polygons) {
+          missing.push(h.name);
+          continue;
+        }
+        await addFeatureShape(
+          entry.mapId,
+          { name: h.name, polygons, code: h.code },
+          {
+            color: h.color,
+            fill: h.fill,
+            outline: h.outline,
+            startFrame: currentMapFrame(entry),
+            drawFrames: shapeDrawOn.value ? Math.round(4 * entry.frameRate) : 0,
+            terrain: terrain.value
+          }
+        );
+        made++;
+        progress.value = { label: "Adding shape layers", done: made, total: items.length, cancel: () => stopper.abort() };
+      }
+    } finally {
+      progress.value = null;
+    }
+    const notes = [missing.length ? `${missing.length} had no outline` : "", stopper.signal.aborted ? "stopped" : ""].filter(Boolean).join("; ");
+    log(made ? `${made} shape ${made === 1 ? "layer" : "layers"} added${notes ? ` (${notes})` : ""}. Each is independent and follows the map` : notes || "nothing added", made ? "ok" : "muted");
+  });
+
+/** Removes every highlight in the selected list. */
+export const clearHighlights = () =>
+  run("highlights", async () => {
+    if (!highlights.value.length) return;
+    await setHighlights([]);
+    log("cleared highlighted countries", "muted");
+  });
+
+/** Adds an editable shape layer straight from a SearchBar result without moving the preview camera. */
+export const addSearchResultShape = (result: SearchResult, pastPolygons?: number[][][][]) =>
+  run("shape layer", async () => {
+    const list = await readMaps();
+    const entry = list.find((m) => m.mapId === selectedId.value);
+    if (!entry) {
+      log("create or select a map first", "muted");
+      return;
+    }
+    let polygons: number[][][][] | null = null;
+    let code: string | undefined;
+    if (result.kind === "country" && result.code) {
+      polygons = countryOutline(result.code)?.polygons ?? null;
+      code = result.code;
+    } else if (result.kind === "province" && result.code && result.adm1) {
+      polygons = provincesOf(result.code).find((p) => p.id === result.adm1)?.polygons ?? null;
+      code = `${AREA_PREFIX}${result.adm1}`;
+    } else if (result.kind === "district" && result.code && result.adm1) {
+      polygons = districtsOf(result.code).find((d) => d.id === result.adm1)?.polygons ?? null;
+      code = `${AREA_PREFIX}${result.adm1}`;
+    } else if (result.kind === "history" && pastPolygons?.length) {
+      polygons = pastPolygons;
+      code = result.adm1 ? `${AREA_PREFIX}${result.adm1}` : undefined;
+    }
+    if (!polygons?.length) {
+      log(`no outline found for "${result.name}" in this build`, "fail");
+      return;
+    }
+    const style = currentLayerStyle.value;
+    const existing = code ? highlights.value.find((h) => h.code === code) : undefined;
+    const made = await addFeatureShape(
+      entry.mapId,
+      { name: result.name, polygons, code },
+      {
+        color: existing?.color ?? style.accent,
+        fill: existing?.fill ?? 0,
+        outline: existing?.outline ?? style.stroke,
+        startFrame: currentMapFrame(entry),
+        drawFrames: shapeDrawOn.value ? Math.round(4 * entry.frameRate) : 0,
+        terrain: terrain.value
+      }
+    );
+    log(`"${result.name}" added as a shape layer (${made.rings} ${made.rings === 1 ? "path" : "paths"}, ${made.points} points)`, made.expressionErrors.length ? "fail" : "ok");
+  });
+
 /** Writes what is on this map (pins, routes, outlines, callouts, highlighted areas) as a GeoJSON file. */
 export const exportGeoJson = () =>
   run("export", async () => {
@@ -1696,6 +1805,66 @@ export const changeProjection = (next: MapProjection) =>
     }
   });
 
+async function runTargetedLabels(targets: AutoLabelTarget[]): Promise<void> {
+  const mapId = selectedId.value;
+  if (!mapId) {
+    log("create or select a map first", "muted");
+    return;
+  }
+  if (!targets.length) {
+    log("select some countries or features first", "muted");
+    return;
+  }
+  const stopper = new AbortController();
+  const cancel = () => stopper.abort();
+  progress.value = { label: `Adding ${targets.length} selected ${targets.length === 1 ? "label" : "labels"}`, done: 0, total: targets.length, cancel };
+  const choice = labelLanguage.value;
+  const fixed = choice !== "local" && choice !== "local+en";
+  const result = await autoLabels(mapId, {
+    language: fixed ? { kind: "fixed", language: choice as NameLanguage } : { kind: "local" },
+    english: choice === "local+en",
+    onlyTargets: targets,
+    theme: currentTheme.value,
+    terrain: terrain.value,
+    template: currentLabelTemplate.value,
+    design: currentLabelDesign.value,
+    designImages: labelImageFolders.value,
+    signal: stopper.signal,
+    onProgress: (done, total) => (progress.value = { label: "Adding selected labels", done, total, cancel })
+  });
+  log(
+    result.cancelled
+      ? `labels cancelled: ${result.labels} of ${result.planned} added`
+      : `labeled ${result.labels} selected ${result.labels === 1 ? "place" : "places"} (${result.layers} layers, ${result.removed} old layers replaced)`,
+    result.expressionErrors.length ? "fail" : "ok"
+  );
+}
+
+/** Places editable Auto labels ONLY for the countries and areas currently highlighted. */
+export const labelSelectedHighlights = () =>
+  run("labels", async () => {
+    const items = highlights.value;
+    if (!items.length) {
+      log("select or highlight some countries first", "muted");
+      return;
+    }
+    const worldCountries = placeIndex().records.filter((r) => r.kind === "country");
+    const targets: AutoLabelTarget[] = [];
+    for (const h of items) {
+      if (!isAreaCode(h.code)) {
+        const rec = worldCountries.find((r) => r.country === h.code);
+        if (rec) {
+          targets.push({ id: rec.id, code: h.code, name: h.name, lat: rec.lat, lng: rec.lng });
+          continue;
+        }
+      }
+      const polygons = outlineFor(h.code);
+      const center = polygons ? centreOf(polygons) : null;
+      if (center) targets.push({ id: `sel:${h.code}`, code: isAreaCode(h.code) ? undefined : h.code, name: h.name, lat: center.lat, lng: center.lng });
+    }
+    await runTargetedLabels(targets);
+  });
+
 export const runAutoLabels = () =>
   run("labels", async () => {
     const mapId = selectedId.value;
@@ -1812,7 +1981,7 @@ export const buildNumbersSample = () =>
 export function renderBasemap(quality: RenderQuality): void {
   const entry = selected.value;
   if (!entry) return;
-  const settings = quality === "preview" ? PREVIEW_SETTINGS : renderSettings.value;
+  const settings = quality === "preview" ? { ...PREVIEW_SETTINGS, labels: renderSettings.value.labels } : renderSettings.value;
   renderQueue.add({ mapId: entry.mapId, quality, settings, basemap: basemap.value, theme: currentTheme.value, relief: reliefOn.value, highlights: highlights.value, areas: areas.value, highlightLayers: highlightLayers.value, sky: skyOn.value, history: history.value, terrain: terrain.value, osmData: osmData.value, dataFill: dataFill.value, heat: heat.value, lookDetails: lookDetails.value, own: ownImagery.value }, entry.mapCompName);
   tab.value = "render";
 }
@@ -2204,6 +2373,24 @@ export const shapePickedFeatures = () =>
       .filter(Boolean)
       .join("; ");
     log(made ? `${made} shape ${made === 1 ? "layer" : "layers"} added${notes ? ` (${notes})` : ""}. They follow the map; restyle them like any shape layer` : notes || "nothing to add", made ? "ok" : "muted");
+  });
+
+/** Places editable Auto labels ONLY for the features ticked in Browse features. */
+export const labelPickedFeatures = () =>
+  run("labels", async () => {
+    const picks = pickedFeatures();
+    if (!picks.length) {
+      log("tick some features first", "muted");
+      return;
+    }
+    const sources = featureSources();
+    const targets: AutoLabelTarget[] = [];
+    for (const row of picks) {
+      const code = row.source === "country" ? String(row.props.code ?? "") : undefined;
+      const center = featureCentre(row, sources);
+      if (center) targets.push({ id: `pick:${row.id}`, code, name: row.name, lat: center.lat, lng: center.lng });
+    }
+    await runTargetedLabels(targets);
   });
 
 /** The outline of every ticked feature as one area, with the borders between the touching ones gone. */
@@ -3325,6 +3512,14 @@ export const changeLookDetails = (next: Partial<LookDetails>) =>
     }
   });
 
+export const changeLabelVisibility = (next: LabelVisibility) => changeLookDetails({ labelVisibility: next });
+export const toggleLabelCategory = (category: LabelCategory, on: boolean) => changeLabelVisibility({ ...labelVisibility.value, [category]: on });
+export const toggleLabelGroup = (groupId: LabelGroupId, on: boolean) => changeLabelVisibility(setGroupVisibility(labelVisibility.value, groupId, on));
+export const applyLabelVisibilityPreset = (preset: LabelPresetId) => changeLabelVisibility(visibilityForPreset(preset));
+export const showAllBasemapLabels = () => changeLabelVisibility(allLabelVisibility(true));
+export const hideAllBasemapLabels = () => changeLabelVisibility(allLabelVisibility(false));
+export const resetBasemapLabelVisibility = () => changeLabelVisibility({ ...DEFAULT_LABEL_VISIBILITY });
+
 /** Draws the preview again from the selected map's settings (after a test drew something else in it). */
 export const refreshPreview = () => setPreviewStyle(basemap.value, projection.value, look());
 
@@ -3528,7 +3723,7 @@ export const lookFromImage = (file: File) =>
 export const saveLook = () =>
   run("save the look", async () => {
     const name = `${themeById(themeId.value).label}${lookFollowsTheme.value ? "" : " (yours)"}`;
-    const text = writeLookFile(name, themeId.value, lookOverride.value);
+    const text = writeLookFile(name, themeId.value, lookOverride.value, lookDetails.value);
     const written = await callHost<string | null>("saveTextFile", { text, suggestedName: lookFileName(name) });
     if (written) log(`the look is saved as ${written}`, "ok");
   });
@@ -3559,8 +3754,9 @@ export const openLookFile = (file: File) =>
     }
     themeId.value = themeById(read.base).id;
     lookOverride.value = read.colours;
+    if (read.details) lookDetails.value = read.details;
     if (selectedId.value) {
-      await callHost("setMapSettings", { mapId: selectedId.value, theme: themeId.value, look: read.colours });
+      await callHost("setMapSettings", { mapId: selectedId.value, theme: themeId.value, look: read.colours, ...(read.details ? { lookDetails: read.details } : {}) });
       await readMaps();
     }
     log(`the look "${read.name}" is on this map`, "ok");

@@ -3,6 +3,13 @@
 // applied to a finished style so every look, bundled or the designer's own, takes them the same way.
 
 import { scaleValue } from "./scaleStyle.ts";
+import {
+  DEFAULT_LABEL_VISIBILITY,
+  describeLabelVisibility,
+  isDefaultLabelVisibility,
+  normaliseLabelVisibility,
+  type LabelVisibility
+} from "./labelVisibility.ts";
 
 export type LabelDensity = "fewer" | "normal" | "more";
 
@@ -13,6 +20,8 @@ export type LookDetails = {
   roads: number;
   /** How many names the map itself draws. */
   labels: LabelDensity;
+  /** Which geographical label categories the basemap draws (omitted when at default). */
+  labelVisibility?: LabelVisibility;
 };
 
 export const DEFAULT_DETAILS: LookDetails = { lines: 1, roads: 1, labels: "normal" };
@@ -24,15 +33,25 @@ const factor = (value: unknown): number => (typeof value === "number" && Number.
 /** What a map carries, repaired. */
 export function normaliseDetails(raw: unknown): LookDetails {
   const source = (raw ?? {}) as Partial<LookDetails>;
-  return {
+  const out: LookDetails = {
     lines: factor(source.lines),
     roads: factor(source.roads),
     labels: source.labels === "fewer" || source.labels === "more" ? source.labels : "normal"
   };
+  if (source.labelVisibility !== undefined) {
+    const vis = normaliseLabelVisibility(source.labelVisibility);
+    if (!isDefaultLabelVisibility(vis)) out.labelVisibility = vis;
+  }
+  return out;
 }
 
+/** Complete label visibility settings for a map, falling back to default plugin behaviour. */
+export const resolvedLabelVisibility = (details: LookDetails | null | undefined): LabelVisibility =>
+  details?.labelVisibility ? normaliseLabelVisibility(details.labelVisibility) : DEFAULT_LABEL_VISIBILITY;
+
 /** True when nothing is turned, so the look draws as it is. */
-export const plainDetails = (details: LookDetails): boolean => details.lines === 1 && details.roads === 1 && details.labels === "normal";
+export const plainDetails = (details: LookDetails): boolean =>
+  details.lines === 1 && details.roads === 1 && details.labels === "normal" && isDefaultLabelVisibility(details.labelVisibility);
 
 type Layer = { type: string; layout?: Record<string, unknown>; paint?: Record<string, unknown>; metadata?: Record<string, unknown>; minzoom?: number };
 
@@ -56,11 +75,16 @@ export function applyLookDetails<T extends { layers: unknown[] }>(style: T, deta
     const group = layer.metadata?.["lml:group"];
     if (layer.type === "line" && (group === "boundaries" || group === "water") && details.lines !== 1) return widthScaled(layer, details.lines);
     if (layer.type === "line" && group === "roads" && details.roads !== 1) return widthScaled(layer, details.roads);
-    if (layer.type === "symbol" && group === "labels" && details.labels !== "normal") {
+    if (group === "labels" && details.labels !== "normal") {
       const fewer = details.labels === "fewer";
-      const next: Layer = { ...layer, layout: { ...(layer.layout ?? {}), "text-padding": fewer ? 24 : 0 } };
-      if (typeof layer.minzoom === "number") next.minzoom = Math.max(0, layer.minzoom + (fewer ? 1 : -1));
-      return next;
+      if (layer.type === "symbol") {
+        const next: Layer = { ...layer, layout: { ...(layer.layout ?? {}), "text-padding": fewer ? 24 : 0 } };
+        if (typeof layer.minzoom === "number") next.minzoom = Math.max(0, layer.minzoom + (fewer ? 1 : -1));
+        return next;
+      }
+      if (layer.type === "circle" && typeof layer.minzoom === "number") {
+        return { ...layer, minzoom: Math.max(0, layer.minzoom + (fewer ? 1 : -1)) };
+      }
     }
     return layer;
   });
@@ -73,5 +97,6 @@ export function describeDetails(details: LookDetails): string {
   if (details.lines !== 1) parts.push(`lines ${details.lines}x`);
   if (details.roads !== 1) parts.push(`roads ${details.roads}x`);
   if (details.labels !== "normal") parts.push(`${details.labels} names`);
+  if (!isDefaultLabelVisibility(details.labelVisibility)) parts.push(describeLabelVisibility(resolvedLabelVisibility(details)));
   return parts.join(", ");
 }

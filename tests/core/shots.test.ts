@@ -4,7 +4,8 @@ import { project, type View } from "../../src/core/camera/camera.ts";
 import { EASING_IDS, EASING_PRESETS, easingBezier, easingFunction } from "../../src/core/camera/easing.ts";
 import { fitBounds, fitPoints } from "../../src/core/camera/fit.ts";
 import { Polyline, routeMove } from "../../src/core/camera/routeMove.ts";
-import { bakeShots, buildTimeline, normaliseShotList, suggestedMoveSeconds, viewAtFrame, type Shot, type ShotList } from "../../src/core/camera/shots.ts";
+import { bakeShots, buildTimeline, normaliseShotList, suggestedMoveSeconds, viewAtFrame, type BakedControl, type Shot, type ShotList } from "../../src/core/camera/shots.ts";
+import { cubicBezier } from "../../src/core/camera/easing.ts";
 import { greatCircle } from "../../src/core/geo/greatCircle.ts";
 
 const hd = { width: 1920, height: 1080 };
@@ -192,7 +193,7 @@ test("shot list timeline: frames, continuity and exact shots", () => {
   assert.deepEqual(viewAtFrame(timeline, 9999), viewAtFrame(timeline, 650));
 });
 
-test("baking: still holds need two keys, moves one key per frame, cuts hold their last frame", () => {
+test("baking: still holds need two keys, smooth monotonic moves collapse to minimal Bezier keys, cuts hold their last frame", () => {
   const list: ShotList = {
     v: 1,
     start: 0,
@@ -207,11 +208,12 @@ test("baking: still holds need two keys, moves one key per frame, cuts hold thei
     [0, 59, 60, 120]
   );
   assert.deepEqual(zoom.values.slice(0, 4), [15, 15, 14.5, 14.5]);
+  assert.equal(zoom.eases[1].outType, "hold");
   assert.deepEqual(
     baked.holdTimes.map((t) => Math.round(t * 30)),
     [59]
   );
-  assert.ok(baked.keyCount < baked.denseKeyCount * 0.7, `${baked.keyCount} of ${baked.denseKeyCount}`);
+  assert.ok(baked.keyCount < baked.denseKeyCount * 0.2, `${baked.keyCount} of ${baked.denseKeyCount}`);
   assert.deepEqual(
     baked.markers.map((m) => [m.name, Math.round(m.time * 30)]),
     [
@@ -223,6 +225,105 @@ test("baking: still holds need two keys, moves one key per frame, cuts hold thei
   for (const control of baked.controls) {
     for (let i = 1; i < control.times.length; i++) assert.ok(control.times[i] > control.times[i - 1], "times increase");
     assert.equal(control.times[control.times.length - 1], baked.endTime);
+    assert.equal(control.eases.length, control.times.length);
+  }
+});
+
+/** Reconstructs AE's exact cubic Bézier value at time `t` from baked keys and KeyframeEase. */
+function evalBakedControl(control: BakedControl, t: number): number {
+  const { times, values, eases } = control;
+  if (t <= times[0]) return values[0];
+  if (t >= times[times.length - 1]) return values[values.length - 1];
+  let idx = 0;
+  for (let i = 0; i < times.length - 1; i++) {
+    if (t >= times[i] && t <= times[i + 1]) {
+      idx = i;
+      break;
+    }
+  }
+  const t0 = times[idx];
+  const t1 = times[idx + 1];
+  const v0 = values[idx];
+  const v1 = values[idx + 1];
+  const dt = t1 - t0;
+  const dv = v1 - v0;
+  const u = (t - t0) / dt;
+  const outE = eases[idx];
+  const inE = eases[idx + 1];
+  if (outE.outType === "hold") return v0;
+  if (outE.outType === "linear" && inE.inType === "linear") return v0 + dv * u;
+  if (Math.abs(dv) < 1e-12) return v0;
+  const x1 = outE.outType === "bezier" ? outE.outInfluence / 100 : 1 / 3;
+  const y1 = outE.outType === "bezier" ? (outE.outSpeed * (x1 * dt)) / dv : 1 / 3;
+  const x2 = inE.inType === "bezier" ? 1 - inE.inInfluence / 100 : 2 / 3;
+  const y2 = inE.inType === "bezier" ? 1 - (inE.inSpeed * ((1 - x2) * dt)) / dv : 2 / 3;
+  return v0 + dv * cubicBezier(x1, y1, x2, y2)(u);
+}
+
+test("baking: monotonic fly/straight/hold moves use only endpoint keys per move while arcs keep necessary peaks", () => {
+  // Ukraine -> Europe monotonic zoom-out & pan: no unnecessary middle keys during the 2s move.
+  const ukraine = { center: { lat: 49.55, lng: 30.84 }, zoom: 5, bearing: 0, pitch: 0 };
+  const europe = { center: { lat: 43.76, lng: 54.05 }, zoom: 2.61, bearing: 0, pitch: 0 };
+  const monoList: ShotList = {
+    v: 1,
+    start: 0,
+    shots: [
+      shot("u", ukraine, { hold: 2 }),
+      shot("e", europe, { hold: 2, move: { kind: "fly", seconds: 2, easing: { id: "smooth" } } })
+    ]
+  };
+  const monoBaked = bakeShots(monoList, hd, 30);
+  // 4 segments/boundaries: hold1(0..60), move(60..120), hold2(120..180) => at most 4 keys per control!
+  for (const c of monoBaked.controls) {
+    assert.equal(c.times.length, 4, `${c.key} has only segment-boundary keys`);
+    for (const ke of c.eases) {
+      assert.ok(ke.inInfluence >= 0.1 && ke.inInfluence <= 100);
+      assert.ok(ke.outInfluence >= 0.1 && ke.outInfluence <= 100);
+      assert.ok(Number.isFinite(ke.inSpeed) && Number.isFinite(ke.outSpeed));
+    }
+  }
+
+  // Arcing fly (Lahore -> Delhi at same zoom): zoom dips down then comes back up -> keeps middle peak key.
+  const lahore = { center: { lat: 31.52, lng: 74.36 }, zoom: 9, bearing: 0, pitch: 0 };
+  const delhi = { center: { lat: 28.61, lng: 77.21 }, zoom: 9, bearing: 0, pitch: 0 };
+  const arcList: ShotList = {
+    v: 1,
+    start: 0,
+    shots: [
+      shot("l", lahore, { hold: 1 }),
+      shot("d", delhi, { hold: 1, move: { kind: "fly", seconds: 4, easing: { id: "smooth" } } })
+    ]
+  };
+  const arcBaked = bakeShots(arcList, hd, 30);
+  const arcZoom = arcBaked.controls.find((c) => c.key === "zoom")!;
+  assert.ok(arcZoom.times.length >= 5, `zoom arc keeps peak key (${arcZoom.times.length} keys)`);
+  assert.ok(Math.min(...arcZoom.values) < 8.5, "zoom dips well below endpoints at the middle peak");
+
+  // Reconstructed AE curve accurately follows buildTimeline across straight, fly, animated hold, and route moves.
+  const complex: ShotList = {
+    v: 1,
+    start: 0,
+    shots: [
+      shot("p", paris, { hold: 2, orbit: 30, holdEasing: { id: "smooth" } }),
+      shot("t", tokyo, { hold: 1, move: { kind: "fly", seconds: 5, easing: { id: "cinematic" }, height: "normal", pitchDip: true } }),
+      shot("g", globe, { hold: 1, move: { kind: "straight", seconds: 3, easing: { id: "softLanding" } } })
+    ]
+  };
+  const tl = buildTimeline(complex, hd, 30);
+  const cb = bakeShots(complex, hd, 30);
+  for (let f = tl.startFrame; f <= tl.endFrame; f++) {
+    const t = f / 30;
+    const ref = viewAtFrame(tl, f)!;
+    const lat = evalBakedControl(cb.controls.find((c) => c.key === "lat")!, t);
+    const lng = evalBakedControl(cb.controls.find((c) => c.key === "lng")!, t);
+    const z = evalBakedControl(cb.controls.find((c) => c.key === "zoom")!, t);
+    const b = evalBakedControl(cb.controls.find((c) => c.key === "bearing")!, t);
+    const p = evalBakedControl(cb.controls.find((c) => c.key === "pitch")!, t);
+    const shifted = project({ center: { lat, lng }, zoom: ref.zoom, bearing: ref.bearing, pitch: ref.pitch }, hd, ref.center);
+    assert.ok(shifted.visible && Math.hypot(shifted.x - hd.width / 2, shifted.y - hd.height / 2) <= 20, `center within 20px at f=${f}`);
+    assert.ok(Math.abs(Math.pow(2, z - ref.zoom) - 1) * 540 <= 15, `zoom scale within tolerance at f=${f}`);
+    assert.ok(Math.abs(b - ref.bearing) <= 1.5, `bearing close at f=${f}`);
+    assert.ok(Math.abs(p - ref.pitch) <= 3.5, `pitch close at f=${f}`);
   }
 });
 

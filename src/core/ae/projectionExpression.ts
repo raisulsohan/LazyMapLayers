@@ -80,6 +80,14 @@ function lmlFromComp(p) {
   if (!lmlOwnT[6]) return fromComp(p);
   return [lmlOwnT[0] + p[0] * lmlOwnT[2] + p[1] * lmlOwnT[4], lmlOwnT[1] + p[0] * lmlOwnT[3] + p[1] * lmlOwnT[5]];
 }
+var lmlComb = (lmlMapT[6] && lmlOwnT[6]) ? [
+  lmlOwnT[0] + lmlMapT[0] * lmlOwnT[2] + lmlMapT[1] * lmlOwnT[4],
+  lmlOwnT[1] + lmlMapT[0] * lmlOwnT[3] + lmlMapT[1] * lmlOwnT[5],
+  lmlMapT[2] * lmlOwnT[2] + lmlMapT[3] * lmlOwnT[4],
+  lmlMapT[2] * lmlOwnT[3] + lmlMapT[3] * lmlOwnT[5],
+  lmlMapT[4] * lmlOwnT[2] + lmlMapT[5] * lmlOwnT[4],
+  lmlMapT[4] * lmlOwnT[3] + lmlMapT[5] * lmlOwnT[5]
+] : null;
 `;
   return `function lmlAffine(f) {
   var o = f([0, 0]), x = f([1, 0]), y = f([0, 1]), c = f([1, 1]);
@@ -108,50 +116,61 @@ export function projectionPrelude(): string {
 function lmlGround(elevation) {
   return ((elevation || 0) - lmlView.ground) * lmlView.height;
 }
-function lmlProject(lat, lng, altitude, ref) {
+var lmlC = (function () {
   var DEG = Math.PI / 180, MAXLAT = ${num(MAX_LATITUDE)}, EARTH = ${num(EARTH_RADIUS_M)};
   var v = lmlView, W = map.source.width, H = map.source.height, D = H / 2 / ${num(Math.tan(DEFAULT_FOV_RAD / 2))};
-  var alt = altitude || 0;
   var size = ${num(TILE_SIZE)} * Math.pow(2, v.zoom);
   var t = 0;
   if (v.globe) t = Math.max(0, Math.min(1, (${num(GLOBE_TO_MERCATOR.to)} - v.zoom) / ${num(GLOBE_TO_MERCATOR.to - GLOBE_TO_MERCATOR.from)}));
   var b = v.bearing * DEG, p = v.pitch * DEG;
+  var cb = Math.cos(b), sb = Math.sin(b), cp = Math.cos(p), sp = Math.sin(p);
+  var cLat = Math.cos(v.lat * DEG), sLat = Math.sin(v.lat * DEG);
+  var r = t > 0 ? size / (2 * Math.PI) / cLat : 0;
+  var cl = t > 0 ? Math.cos(-v.lng * DEG) : 1, sl = t > 0 ? Math.sin(-v.lng * DEG) : 0;
+  return {
+    DEG: DEG, MAXLAT: MAXLAT, EARTH: EARTH,
+    W2: W / 2, H2: H / 2, D: D, size: size, t: t,
+    cb: cb, sb: sb, cp: cp, sp: sp, cLat: cLat, sLat: sLat,
+    vx: lmlMercX(v.lng), vy: lmlMercY(v.lat, MAXLAT),
+    altK: size / (2 * Math.PI * EARTH * cLat),
+    r: r, cl: cl, sl: sl, cy: -r * sp, cz: -r * cp - D
+  };
+})();
+function lmlProject(lat, lng, altitude, ref) {
+  var v = lmlView, c = lmlC, alt = altitude || 0;
   var fx = 0, fy = 0, fw = 1, gx = 0, gy = 0, gw = 1, gVisible = true;
-  if (t < 1) {
+  if (c.t < 1) {
     var anchor = lng;
     if (typeof ref === "number") anchor = ref;
     var near = lng + 360 * Math.round((v.lng - anchor) / 360);
-    var dx = (lmlMercX(near) - lmlMercX(v.lng)) * size, dy = (lmlMercY(lat, MAXLAT) - lmlMercY(v.lat, MAXLAT)) * size;
-    var xr = Math.cos(b) * dx + Math.sin(b) * dy, yr = -Math.sin(b) * dx + Math.cos(b) * dy;
-    var h = alt * size / (2 * Math.PI * EARTH * Math.cos(v.lat * DEG));
-    fw = D - yr * Math.sin(p) - h * Math.cos(p);
-    fx = D * xr;
-    fy = D * (yr * Math.cos(p) - h * Math.sin(p));
+    var dx = (lmlMercX(near) - c.vx) * c.size, dy = (lmlMercY(lat, c.MAXLAT) - c.vy) * c.size;
+    var xr = c.cb * dx + c.sb * dy, yr = -c.sb * dx + c.cb * dy;
+    var h = alt ? alt * c.altK : 0;
+    fw = c.D - yr * c.sp - h * c.cp;
+    fx = c.D * xr;
+    fy = c.D * (yr * c.cp - h * c.sp);
   }
-  if (t > 0) {
-    var r = size / (2 * Math.PI) / Math.cos(v.lat * DEG);
-    var lift = r * (1 + alt / EARTH);
-    var x = Math.sin(lng * DEG) * Math.cos(lat * DEG) * lift, y = Math.sin(lat * DEG) * lift, z = Math.cos(lng * DEG) * Math.cos(lat * DEG) * lift, s = 0;
-    var cl = Math.cos(-v.lng * DEG), sl = Math.sin(-v.lng * DEG);
-    s = cl * x + sl * z; z = -sl * x + cl * z; x = s;
-    var cp = Math.cos(v.lat * DEG), sp = Math.sin(v.lat * DEG);
-    s = cp * y - sp * z; z = sp * y + cp * z; y = s;
-    z -= r;
-    s = Math.cos(b) * x - Math.sin(b) * y; y = Math.sin(b) * x + Math.cos(b) * y; x = s;
-    s = Math.cos(p) * y + Math.sin(p) * z; z = -Math.sin(p) * y + Math.cos(p) * z; y = s;
-    z -= D;
-    var cy = -r * Math.sin(p), cz = -r * Math.cos(p) - D;
+  if (c.t > 0) {
+    var lift = c.r * (1 + alt / c.EARTH);
+    var laR = lat * c.DEG, lnR = lng * c.DEG, cP = Math.cos(laR);
+    var x = Math.sin(lnR) * cP * lift, y = Math.sin(laR) * lift, z = Math.cos(lnR) * cP * lift, s = 0;
+    s = c.cl * x + c.sl * z; z = -c.sl * x + c.cl * z; x = s;
+    s = c.cLat * y - c.sLat * z; z = c.sLat * y + c.cLat * z; y = s;
+    z -= c.r;
+    s = c.cb * x - c.sb * y; y = c.sb * x + c.cb * y; x = s;
+    s = c.cp * y + c.sp * z; z = -c.sp * y + c.cp * z; y = s;
+    z -= c.D;
     if (alt <= 0) {
-      gVisible = -x * x - (y - cy) * y - (z - cz) * z > 0;
+      gVisible = -x * x - (y - c.cy) * y - (z - c.cz) * z > 0;
     } else {
-      var u = Math.max(0, Math.min(1, (cy * y + cz * z) / (x * x + y * y + z * z)));
-      gVisible = (u * x) * (u * x) + (u * y - cy) * (u * y - cy) + (u * z - cz) * (u * z - cz) >= r * r;
+      var u = Math.max(0, Math.min(1, (c.cy * y + c.cz * z) / (x * x + y * y + z * z)));
+      gVisible = (u * x) * (u * x) + (u * y - c.cy) * (u * y - c.cy) + (u * z - c.cz) * (u * z - c.cz) >= c.r * c.r;
     }
-    gx = D * x; gy = -D * y; gw = -z;
+    gx = c.D * x; gy = -c.D * y; gw = -z;
   }
-  var px = fx + (gx - fx) * t, py = fy + (gy - fy) * t, w = fw + (gw - fw) * t;
-  var scaleAtPoint = 1 + (Math.cos(lat * DEG) / Math.cos(v.lat * DEG) - 1) * t;
-  return { x: W / 2 + px / w, y: H / 2 + py / w, w: w, visible: w > 1e-6 && (t === 0 || gVisible), k: D / w * scaleAtPoint };
+  var px = fx + (gx - fx) * c.t, py = fy + (gy - fy) * c.t, w = fw + (gw - fw) * c.t;
+  var scaleAtPoint = 1 + (Math.cos(lat * c.DEG) / c.cLat - 1) * c.t;
+  return { x: c.W2 + px / w, y: c.H2 + py / w, w: w, visible: w > 1e-6 && (c.t === 0 || gVisible), k: c.D / w * scaleAtPoint };
 }
 function lmlMercX(lon) {
   return (180 + lon) / 360;

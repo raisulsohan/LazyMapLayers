@@ -150,33 +150,81 @@ export function referenceOf(points: number[][]): number {
  * line across ±180, such as Tokyo to Los Angeles, stays one arc over the Pacific. An open line's
  * longitudes are made continuous first; a closed ring (an area's outline) keeps its own.
  */
+/**
+ * Shared ES3 path projection body expecting `pts`, `ref`, `projectionPrelude()`, and `compTransformSource()`.
+ * Flat 2D paths run an inline tight loop with combined affine transforms and zero per-vertex object
+ * allocations; globe / 3D / pitched-clipped paths preserve exact visibility collapse semantics.
+ */
+export function pathCreateBody(closed: boolean, hasElevation = true): string {
+  return `var out = [], i = 0;
+if (lmlC.t === 0 && lmlComb) {
+  var n = pts.length, c = lmlC, sz = c.size, sz360 = sz / 360;
+  var dx0 = ((180 + 360 * Math.round((lmlView.lng - ref) / 360)) / 360 - c.vx) * sz;
+  var vy = c.vy, cb = c.cb, sb = c.sb, cp = c.cp, sp = c.sp, D = c.D, W2 = c.W2, H2 = c.H2, ak = c.altK;
+  var c0 = lmlComb[0], c1 = lmlComb[1], c2 = lmlComb[2], c3 = lmlComb[3], c4 = lmlComb[4], c5 = lmlComb[5];
+  if (${hasElevation ? "false" : "sp === 0"}) {
+    for (i = 0; i < n; i++) {
+      var pt = pts[i];
+      var dx = dx0 + pt[1] * sz360;
+      var dy = (lmlMercY(pt[0], c.MAXLAT) - vy) * sz;
+      var mx = W2 + cb * dx + sb * dy;
+      var my = H2 - sb * dx + cb * dy;
+      out.push([c0 + mx * c2 + my * c4, c1 + mx * c3 + my * c5]);
+    }
+  } else {
+    var gOn = ${hasElevation ? "lmlView.height !== 0" : "false"}, gGnd = lmlView.ground, gHt = lmlView.height;
+    var xs = [], ys = [], vis = [], first = -1;
+    for (i = 0; i < n; i++) {
+      var pt2 = pts[i];
+      var dx2 = dx0 + pt2[1] * sz360;
+      var dy2 = (lmlMercY(pt2[0], c.MAXLAT) - vy) * sz;
+      var xr = cb * dx2 + sb * dy2, yr = -sb * dx2 + cb * dy2;
+      var alt = ${hasElevation ? "pt2[2] + (gOn ? (pt2[3] - gGnd) * gHt : 0)" : "0"};
+      var h = alt ? alt * ak : 0;
+      var fw = D - yr * sp - h * cp;
+      var ok = fw > 1e-6;
+      var mx2 = W2 + D * xr / fw;
+      var my2 = H2 + D * (yr * cp - h * sp) / fw;
+      xs.push(c0 + mx2 * c2 + my2 * c4);
+      ys.push(c1 + mx2 * c3 + my2 * c5);
+      vis.push(ok);
+      if (ok && first < 0) first = i;
+    }
+    var last = null;
+    for (i = 0; i < n; i++) {
+      if (first < 0) last = [xs[0], ys[0]];
+      else if (vis[i]) last = [xs[i], ys[i]];
+      else if (last === null) last = [xs[first], ys[first]];
+      out.push(last);
+    }
+  }
+} else {
+  var projected = [], firstG = -1, p = null, lastG = null;
+  for (i = 0; i < pts.length; i++) {
+    projected.push(lmlProject(pts[i][0], pts[i][1], pts[i][2] + lmlGround(pts[i][3]), ref));
+    if (firstG < 0 && projected[i].visible) firstG = i;
+  }
+  for (i = 0; i < pts.length; i++) {
+    if (firstG < 0) p = projected[0];
+    else if (projected[i].visible) p = projected[i];
+    else if (lastG === null) p = projected[firstG];
+    else p = null;
+    if (p) lastG = lmlFromComp(lmlToComp([p.x, p.y]));
+    out.push(lastG);
+  }
+}
+createPath(out, [], [], ${closed ? "true" : "false"});`;
+}
+
 export function routePathExpression(points: number[][], options: { closed?: boolean; marker?: string } = {}): string {
   const line = options.closed ? points : withContinuousLongitudes(points);
   const data = JSON.stringify(line.map((p) => p.map((v) => Math.round(v * 1e6) / 1e6)));
+  const hasElevation = line.some((p) => (p[2] ?? 0) !== 0 || (p[3] ?? 0) !== 0);
   return `${options.marker ?? ROUTE_MARKER} (generated)
 var map = effect("Map")(1);
 ${projectionPrelude()}${compTransformSource()}var pts = ${data};
 var ref = ${num(referenceOf(line))};
-var projected = [], first = -1, i = 0;
-for (i = 0; i < pts.length; i++) {
-  projected.push(lmlProject(pts[i][0], pts[i][1], pts[i][2] + lmlGround(pts[i][3]), ref));
-  if (first < 0 && projected[i].visible) first = i;
-}
-var out = [], last = null, p = null;
-for (i = 0; i < pts.length; i++) {
-  if (first < 0) {
-    p = projected[0];
-  } else if (projected[i].visible) {
-    p = projected[i];
-  } else if (last === null) {
-    p = projected[first];
-  } else {
-    p = null;
-  }
-  if (p) last = lmlFromComp(lmlToComp([p.x, p.y]));
-  out.push(last);
-}
-createPath(out, [], [], ${options.closed ? "true" : "false"});`;
+${pathCreateBody(!!options.closed, hasElevation)}`;
 }
 
 /**

@@ -64,15 +64,17 @@ export function ringArea(ring: number[][]): number {
  * crenulated coastline loses its detail evenly instead of keeping the tip of every fjord as a spike,
  * and islands too small to matter disappear rather than becoming triangles.
  */
-export function simplifyFeature(polygons: number[][][][], maxPoints: number, maxRings = 40): number[][][][] {
+export function simplifyFeature(polygons: number[][][][], maxPoints: number, maxRings = 16): number[][][][] {
   const usable = polygons.filter((polygon) => polygon.length && polygon[0].length >= 4);
   if (!usable.length) return [];
   const largest = usable
     .map((polygon) => ({ polygon, area: ringArea(polygon[0]) }))
     .sort((a, b) => b.area - a.area);
+  const minArea = largest[0].area * 0.0002;
   const kept: number[][][][] = [];
   let rings = 0;
   for (const entry of largest) {
+    if (kept.length && entry.area < minArea) break;
     if (kept.length && rings + entry.polygon.length > maxRings) break;
     kept.push(entry.polygon);
     rings += entry.polygon.length;

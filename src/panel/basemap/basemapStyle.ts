@@ -31,6 +31,7 @@ import { hillshadeIndex, hillshadePaint, type TerrainSetting } from "../../core/
 import type { Bbox } from "../../core/tiles/tileMath.ts";
 import { hasTerrainPack, terrainArchivePath } from "../terrain.ts";
 import type { HistorySetting } from "../../core/history/historyStyle.ts";
+import { DEFAULT_LABEL_VISIBILITY, type LabelVisibility } from "../../core/style/labelVisibility.ts";
 import { loadHistoryYear, type LoadedYear } from "../data/history.ts";
 import { historyDrawData, isHistoryLayer, withHistory } from "./historyLayers.ts";
 
@@ -45,6 +46,8 @@ export type Marker = { lat: number; lng: number; radius?: number; color?: string
 
 export type BasemapStyleOptions = {
   labels: boolean;
+  /** Which geographical label categories to draw when `labels` is true. */
+  labelVisibility?: LabelVisibility;
   projection?: MapProjection;
   markers?: Marker[];
   /** Style animations the map has controls for, such as "bordersDraw". */
@@ -173,6 +176,13 @@ function rampWindow(layer: LayerSpecification, fadeIn: ZoomRamp | null, fadeOut:
   if (fadeOut) stops.push(Math.max(fadeOut.from, stops.length ? stops[stops.length - 2] + 1e-3 : fadeOut.from), current, Math.max(fadeOut.to, (stops.length ? stops[stops.length - 2] : fadeOut.from) + 2e-3), 0);
   if (!stops.length) return limited;
   paint[key] = ["interpolate", ["linear"], ["zoom"], ...stops];
+  if (layer.type === "circle" && "circle-stroke-width" in paint) {
+    const strokeCurrent = typeof paint["circle-stroke-opacity"] === "number" ? paint["circle-stroke-opacity"] : 1;
+    const strokeStops: number[] = [];
+    if (fadeIn) strokeStops.push(fadeIn.from, 0, fadeIn.to, strokeCurrent);
+    if (fadeOut) strokeStops.push(Math.max(fadeOut.from, strokeStops.length ? strokeStops[strokeStops.length - 2] + 1e-3 : fadeOut.from), strokeCurrent, Math.max(fadeOut.to, (strokeStops.length ? strokeStops[strokeStops.length - 2] : fadeOut.from) + 2e-3), 0);
+    if (strokeStops.length) paint["circle-stroke-opacity"] = ["interpolate", ["linear"], ["zoom"], ...strokeStops];
+  }
   return { ...limited, paint } as LayerSpecification;
 }
 
@@ -235,14 +245,15 @@ function withOwnImagery(style: StyleSpecification, own: OwnImagery): StyleSpecif
 
 export function basemapStyle(basemap: BasemapSource, options: BasemapStyleOptions): StyleSpecification {
   const theme = themeFrom(options.theme);
+  const vis = options.labelVisibility ?? DEFAULT_LABEL_VISIBILITY;
   const imagery: WorldImagery = {};
   if (theme.satellite && hasImagery("blue-marble")) imagery.satelliteUrl = registerLocalArchive("lml-blue-marble", imageryPath("blue-marble"));
   if (options.relief && !theme.satellite && hasImagery("relief")) imagery.reliefUrl = registerLocalArchive("lml-relief", imageryPath("relief"));
-  let world = naturalEarthStyle(registerLocalArchive("natural-earth", naturalEarthArchivePath()), { labels: options.labels, theme, imagery, highlights: options.highlights, areas: options.areas, data: options.data, heat: options.heat, countryHits: options.countryHits });
+  let world = naturalEarthStyle(registerLocalArchive("natural-earth", naturalEarthArchivePath()), { labels: options.labels, labelVisibility: vis, theme, imagery, highlights: options.highlights, areas: options.areas, data: options.data, heat: options.heat, countryHits: options.countryHits });
   // Another year: its shapes, borders and names take the place of today's countries.
   const pastYears = options.history ? (options.historyYears?.length ? options.historyYears : [options.history.year]).map(loadHistoryYear).filter((y): y is LoadedYear => !!y) : [];
   const past = pastYears[0] ?? null;
-  if (past) world = withHistory(world, pastYears, theme, { labels: options.labels, satellite: !!imagery.satelliteUrl });
+  if (past) world = withHistory(world, pastYears, theme, { labels: options.labels, countries: vis.countries, satellite: !!imagery.satelliteUrl });
   // Several years cross-fade their own borders; the draw-on then has no layer to draw.
   if (options.animations?.includes("bordersDraw")) world = withAnimatedBorders(world, theme, past ? historyDrawData(past) : undefined);
   if (options.own) world = withOwnImagery(world, options.own);
@@ -310,7 +321,7 @@ export function basemapStyle(basemap: BasemapSource, options: BasemapStyleOption
       // same pyramid to zoom 9 through the tile cache, so a light or online install draws what a full one does.
       const archiveKey = installed && installed.file === offlineWorldPath() ? "lml-offline-world" : `lml-offline-world-${hash64(installed?.file ?? "")}`;
       const worldSource = installed && (!onDemand || installed.maxZoom >= WORLD_DETAIL_MAX_ZOOM) ? registerLocalArchive(archiveKey, installed.file) : { tiles: [osmTileUrl("world")], minzoom: 0, maxzoom: WORLD_DETAIL_MAX_ZOOM };
-      const offline = protomapsStyle(worldSource, { labels: options.labels, theme });
+      const offline = protomapsStyle(worldSource, { labels: options.labels, labelVisibility: vis, theme });
       const sourceId = WORLD_DETAIL_SOURCE;
       // Over a satellite picture the picture is the ground: only lines and names come from the offline world.
       const satellite = !!imagery.satelliteUrl;
@@ -331,7 +342,7 @@ export function basemapStyle(basemap: BasemapSource, options: BasemapStyleOption
       }
     }
     drawn.forEach(({ name, source: tiles, sourceId, tier, maxZoom }) => {
-      const region = protomapsStyle(tiles, { labels: options.labels, theme });
+      const region = protomapsStyle(tiles, { labels: options.labels, labelVisibility: vis, theme });
       light = region.light;
       for (const [id, source] of Object.entries(region.sources)) sources[id === "osm" ? sourceId : id] = source;
       // Over a picture, street detail on demand brings only its lines and names.

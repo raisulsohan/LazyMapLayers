@@ -4,15 +4,17 @@
 //     move: fly | straight | route | cut, with a duration and an easing
 //   shot 2 ...
 //
-// The list is the source of the camera animation. `bakeShots` turns it into keys for the five map
-// controls (one key per frame while the camera moves, two keys for a still hold), and `shotViewAt`
-// gives the view at any time for previews. Durations snap to whole frames. Longitude and bearing stay
-// continuous from shot to shot, so nothing ever spins the long way round.
+// The list is the source of the camera animation. `bakeShots` turns it into minimal keys with
+// fitted cubic Bézier temporal easing for the five map controls (two keys whenever linear or a
+// single Bézier curve stays visually accurate, adding middle keys only for reversals, arcs, or
+// scale-coupled curves), and `shotViewAt` gives the view at any time for previews. Durations snap
+// to whole frames. Longitude and bearing stay continuous from shot to shot, so nothing ever spins
+// the long way round.
 
 import { clampLatitude, lngLatToWorld, unwrapLongitudeNear, worldToLngLat, type LngLat } from "../geo/mercator.ts";
 import { greatCircle } from "../geo/greatCircle.ts";
-import type { View, Viewport } from "./camera.ts";
-import { DEFAULT_EASING, EASING_IDS, easingFunction, type Easing, type EasingId } from "./easing.ts";
+import { project, type View, type Viewport } from "./camera.ts";
+import { DEFAULT_EASING, EASING_IDS, cubicBezier, easingBezier, easingFunction, type Bezier, type Easing, type EasingId } from "./easing.ts";
 import { flight } from "./flight.ts";
 import { flyPath, shortestAngleDelta } from "./flyPath.ts";
 import { routeMove } from "./routeMove.ts";
@@ -308,13 +310,30 @@ export function viewAtFrame(timeline: Timeline, frame: number): View | null {
 export const CONTROL_KEYS = ["lat", "lng", "zoom", "bearing", "pitch"] as const;
 export type ControlKey = (typeof CONTROL_KEYS)[number];
 
+/** After Effects temporal ease description for one keyframe on a 1D map control. */
+export type KeyEase = {
+  inType: "linear" | "bezier";
+  inSpeed: number;
+  inInfluence: number;
+  outType: "linear" | "bezier" | "hold";
+  outSpeed: number;
+  outInfluence: number;
+};
+
+export type BakedControl = {
+  key: ControlKey;
+  times: number[];
+  values: number[];
+  eases: KeyEase[];
+};
+
 export type BakedShots = {
   frameRate: number;
   startTime: number;
   endTime: number;
   frames: number;
   /** Keys per map control; times are scene comp seconds. */
-  controls: { key: ControlKey; times: number[]; values: number[] }[];
+  controls: BakedControl[];
   /** Key times whose outgoing interpolation must be Hold (the frame before a cut). */
   holdTimes: number[];
   markers: { time: number; name: string; shotId: string }[];
@@ -324,15 +343,336 @@ export type BakedShots = {
   denseKeyCount: number;
 };
 
+type FittedPiece =
+  | { a: number; b: number; kind: "linear" | "hold" }
+  | { a: number; b: number; kind: "bezier"; x1: number; y1: number; x2: number; y2: number };
+
 const valueOf = (view: View, key: ControlKey): number =>
   key === "lat" ? view.center.lat : key === "lng" ? view.center.lng : key === "zoom" ? view.zoom : key === "bearing" ? view.bearing : view.pitch;
+
+/** Screen-space pixel discrepancy if `key` takes `pred` instead of `views[i][key]`. */
+function pixelErrorAt(i: number, pred: number, views: View[], key: ControlKey, viewport: Viewport): number {
+  const ref = views[i];
+  if (key === "lat" || key === "lng") {
+    const mod: View = key === "lat" ? { ...ref, center: { lat: pred, lng: ref.center.lng } } : { ...ref, center: { lat: ref.center.lat, lng: pred } };
+    const p = project(mod, viewport, ref.center);
+    return p.visible ? Math.hypot(p.x - viewport.width / 2, p.y - viewport.height / 2) : 9999;
+  }
+  const minDim = Math.max(100, Math.min(viewport.width || 1920, viewport.height || 1080));
+  if (key === "zoom") return Math.abs(Math.pow(2, pred - ref.zoom) - 1) * (minDim / 2);
+  if (key === "bearing") return ((Math.abs(pred - ref.bearing) * Math.PI) / 180) * (minDim / 2);
+  return ((Math.abs(pred - ref.pitch) * Math.PI) / 180) * ((viewport.height || 1080) / 4);
+}
+
+function sampleIndices(a: number, b: number, maxSamples: number): number[] {
+  const span = b - a;
+  if (span <= maxSamples + 1) {
+    const out: number[] = [];
+    for (let i = a + 1; i < b; i++) out.push(i);
+    return out;
+  }
+  const out: number[] = [];
+  for (let s = 1; s <= maxSamples; s++) {
+    const idx = a + Math.round((span * s) / (maxSamples + 1));
+    if (idx > a && idx < b && out[out.length - 1] !== idx) out.push(idx);
+  }
+  return out;
+}
+
+function evaluatePieceError(
+  vs: number[],
+  views: View[],
+  key: ControlKey,
+  viewport: Viewport,
+  a: number,
+  b: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  linear: boolean,
+  indices?: number[]
+): { maxPx: number; worstIdx: number } {
+  const span = b - a;
+  const dv = vs[b] - vs[a];
+  const fn = linear ? (u: number) => u : cubicBezier(x1, y1, x2, y2);
+  let maxPx = 0;
+  let worstIdx = a + (span >> 1);
+  const start = indices ? 0 : a + 1;
+  const end = indices ? indices.length : b;
+  for (let j = start; j < end; j++) {
+    const i = indices ? indices[j] : j;
+    const pred = vs[a] + dv * fn((i - a) / span);
+    const err = pixelErrorAt(i, pred, views, key, viewport);
+    if (err > maxPx) {
+      maxPx = err;
+      worstIdx = i;
+    }
+  }
+  return { maxPx, worstIdx };
+}
+
+/** Finds an interior peak/valley index if `vs[a..b]` significantly reverses direction. */
+function findReversalIndex(vs: number[], a: number, b: number): number {
+  const dv = vs[b] - vs[a];
+  const dir = dv > 0 ? 1 : -1;
+  let minUnder = 0;
+  let minI = -1;
+  let maxOver = 0;
+  let maxI = -1;
+  for (let i = a + 1; i < b; i++) {
+    const under = (vs[a] - vs[i]) * dir;
+    const over = (vs[i] - vs[b]) * dir;
+    if (under > minUnder) {
+      minUnder = under;
+      minI = i;
+    }
+    if (over > maxOver) {
+      maxOver = over;
+      maxI = i;
+    }
+  }
+  if (minUnder > 1e-6 || maxOver > 1e-6) return minUnder >= maxOver ? minI : maxI;
+
+  let revIdx = -1;
+  let revAmt = 0;
+  let extreme = vs[a];
+  for (let i = a + 1; i <= b; i++) {
+    if ((vs[i] - extreme) * dir >= 0) extreme = vs[i];
+    else if ((extreme - vs[i]) * dir > revAmt) {
+      revAmt = (extreme - vs[i]) * dir;
+      revIdx = i;
+    }
+  }
+  if (revAmt > Math.abs(dv) * 1e-3 && revIdx > a && revIdx < b) {
+    let peak = revIdx;
+    for (let i = revIdx - 1; i > a; i--) {
+      if ((vs[i] - vs[peak]) * dir > 0) peak = i;
+      else if ((vs[i] - vs[peak]) * dir < -1e-9) break;
+    }
+    if (peak > a && peak < b) return peak;
+  }
+  return -1;
+}
+
+function fitTrackSpan(
+  vs: number[],
+  views: View[],
+  key: ControlKey,
+  viewport: Viewport,
+  a: number,
+  b: number,
+  pxTol: number,
+  hintBezier: Bezier | null,
+  out: FittedPiece[]
+): void {
+  if (b - a <= 1) {
+    out.push({ a, b, kind: "linear" });
+    return;
+  }
+  let maxDelta = 0;
+  let farIdx = a + 1;
+  for (let i = a + 1; i <= b; i++) {
+    const d = Math.abs(vs[i] - vs[a]);
+    if (d > maxDelta) {
+      maxDelta = d;
+      farIdx = i;
+    }
+  }
+  if (maxDelta < 1e-9) {
+    out.push({ a, b, kind: "linear" });
+    return;
+  }
+
+  const dv = vs[b] - vs[a];
+  const lin = evaluatePieceError(vs, views, key, viewport, a, b, 0, 0, 1, 1, true);
+  if (lin.maxPx <= 0.1) {
+    out.push({ a, b, kind: "linear" });
+    return;
+  }
+
+  if (Math.abs(dv) < 1e-9) {
+    // Returns to the same endpoint value after an excursion: split at the peak.
+    fitTrackSpan(vs, views, key, viewport, a, farIdx, pxTol, null, out);
+    fitTrackSpan(vs, views, key, viewport, farIdx, b, pxTol, null, out);
+    return;
+  }
+
+  if (hintBezier) {
+    const hx1 = clamp(hintBezier[0], 0.002, 0.998);
+    const hx2 = clamp(hintBezier[2], 0.002, 0.998);
+    const hy1 = clamp(hintBezier[1], -0.5, 1.5);
+    const hy2 = clamp(hintBezier[3], -0.5, 1.5);
+    const hErr = evaluatePieceError(vs, views, key, viewport, a, b, hx1, hy1, hx2, hy2, false);
+    if (hErr.maxPx <= 0.25) {
+      out.push({ a, b, kind: "bezier", x1: hx1, y1: hy1, x2: hx2, y2: hy2 });
+      return;
+    }
+  }
+
+  const rev = findReversalIndex(vs, a, b);
+  if (rev > a && rev < b) {
+    fitTrackSpan(vs, views, key, viewport, a, rev, pxTol, null, out);
+    fitTrackSpan(vs, views, key, viewport, rev, b, pxTol, null, out);
+    return;
+  }
+
+  // Fit an overshoot-free monotonic AE cubic Bézier (influence in [0.2%, 99.8%], 0 <= y1 <= y2 <= 1).
+  const span = b - a;
+  const s0 = Math.max(0, ((vs[a + 1] - vs[a]) / dv) * span);
+  const s1 = Math.max(0, ((vs[b] - vs[b - 1]) / dv) * span);
+  const searchIdx = sampleIndices(a, b, 36);
+  const seeds: [number, number, number, number][] = [
+    [1 / 3, 0, 2 / 3, 1],
+    [0.65, 0, 0.35, 1],
+    [0.85, 0, 0.15, 1],
+    [0.85, 0, 0.65, 1],
+    [0.35, 0, 0.15, 1],
+    [0.2, 0.85, 0.25, 1],
+    [1 / 3, clamp(s0 / 3, 0, 1), 2 / 3, clamp(1 - s1 / 3, 0, 1)],
+    [0.85, clamp(s0 * 0.85, 0, 1), 0.65, clamp(1 - s1 * 0.35, 0, 1)]
+  ];
+  if (hintBezier) seeds.unshift([clamp(hintBezier[0], 0.002, 0.998), clamp(hintBezier[1], 0, 1), clamp(hintBezier[2], 0.002, 0.998), clamp(hintBezier[3], 0, 1)]);
+
+  let best = { x1: 1 / 3, y1: 0, x2: 2 / 3, y2: 1, maxPx: Infinity };
+  for (const s of seeds) {
+    const y1 = clamp(s[1], 0, 1);
+    const y2 = clamp(s[3], y1, 1);
+    const r = evaluatePieceError(vs, views, key, viewport, a, b, s[0], y1, s[2], y2, false, searchIdx);
+    if (r.maxPx < best.maxPx) best = { x1: s[0], y1, x2: s[2], y2, maxPx: r.maxPx };
+  }
+
+  let step = 0.16;
+  for (let round = 0; round < 8; round++) {
+    let improved = true;
+    while (improved) {
+      improved = false;
+      for (let d = 0; d < 4; d++) {
+        for (const sg of [-1, 1]) {
+          const c = [best.x1, best.y1, best.x2, best.y2];
+          c[d] += sg * step;
+          c[0] = clamp(c[0], 0.002, 0.998);
+          c[2] = clamp(c[2], 0.002, 0.998);
+          c[1] = clamp(c[1], 0, 1);
+          c[3] = clamp(c[3], c[1], 1);
+          const r = evaluatePieceError(vs, views, key, viewport, a, b, c[0], c[1], c[2], c[3], false, searchIdx);
+          if (r.maxPx < best.maxPx - 1e-4) {
+            best = { x1: c[0], y1: c[1], x2: c[2], y2: c[3], maxPx: r.maxPx };
+            improved = true;
+          }
+        }
+      }
+    }
+    step *= 0.5;
+  }
+
+  const exactBest = evaluatePieceError(vs, views, key, viewport, a, b, best.x1, best.y1, best.x2, best.y2, false);
+  const useLinear = lin.maxPx <= exactBest.maxPx;
+  const maxPx = useLinear ? lin.maxPx : exactBest.maxPx;
+  const worstIdx = useLinear ? lin.worstIdx : exactBest.worstIdx;
+
+  if (maxPx <= pxTol) {
+    out.push(useLinear ? { a, b, kind: "linear" } : { a, b, kind: "bezier", x1: best.x1, y1: best.y1, x2: best.x2, y2: best.y2 });
+    return;
+  }
+
+  const mid = worstIdx > a && worstIdx < b ? worstIdx : a + ((b - a) >> 1);
+  fitTrackSpan(vs, views, key, viewport, a, mid, pxTol, null, out);
+  fitTrackSpan(vs, views, key, viewport, mid, b, pxTol, null, out);
+}
+
+function buildTrackControl(key: ControlKey, views: View[], timeline: Timeline, list: ShotList, viewport: Viewport, required: number[], holdSet: Set<number>): BakedControl {
+  const fps = timeline.frameRate;
+  const first = timeline.startFrame;
+  const vs = views.map((v) => valueOf(v, key));
+  const minDim = Math.max(100, Math.min(viewport.width || 1920, viewport.height || 1080));
+  // ~1.2% of the frame height (clamped 4..20 px): keeps 2 keys on smooth monotonic moves while
+  // preserving intermediate keyframes when arcs, routes, or deep zooms bend noticeably on screen.
+  const pxTol = clamp(0.012 * minDim, 4, 20);
+
+  const hintForSpan = new Map<string, Bezier>();
+  for (const s of timeline.segments) {
+    if (s.cut || s.endFrame <= s.startFrame) continue;
+    const shot = list.shots[s.shot];
+    if (!shot) continue;
+    const easing = s.kind === "move" ? shot.move.easing : (shot.holdEasing ?? { id: "smooth" });
+    hintForSpan.set(`${s.startFrame - first}:${s.endFrame - first}`, easingBezier(easing));
+  }
+
+  const pieces: FittedPiece[] = [];
+  for (let i = 1; i < required.length; i++) {
+    const a = required[i - 1];
+    const b = required[i];
+    if (holdSet.has(a)) {
+      pieces.push({ a, b, kind: "hold" });
+      continue;
+    }
+    const hint = hintForSpan.get(`${a}:${b}`) ?? null;
+    fitTrackSpan(vs, views, key, viewport, a, b, pxTol, hint, pieces);
+  }
+
+  const times: number[] = [];
+  const values: number[] = [];
+  const eases: KeyEase[] = [];
+  const safeSpeed = (num: number, den: number) => {
+    const v = den !== 0 ? num / den : 0;
+    return Number.isFinite(v) ? v : 0;
+  };
+
+  for (let i = 0; i <= pieces.length; i++) {
+    const frame = i < pieces.length ? pieces[i].a : pieces[pieces.length - 1].b;
+    times.push((first + frame) / fps);
+    values.push(vs[frame]);
+
+    const prev = i > 0 ? pieces[i - 1] : null;
+    const next = i < pieces.length ? pieces[i] : null;
+    let inType: "linear" | "bezier" = "linear";
+    let inSpeed = 0;
+    let inInfluence = 33.33;
+    if (prev && prev.kind === "bezier") {
+      const dt = (prev.b - prev.a) / fps;
+      const dv = vs[prev.b] - vs[prev.a];
+      inType = "bezier";
+      inInfluence = (1 - prev.x2) * 100;
+      inSpeed = safeSpeed((1 - prev.y2) * dv, (1 - prev.x2) * dt);
+    }
+
+    let outType: "linear" | "bezier" | "hold" = "linear";
+    let outSpeed = 0;
+    let outInfluence = 33.33;
+    if (next && next.kind === "hold") {
+      outType = "hold";
+    } else if (next && next.kind === "bezier") {
+      const dt = (next.b - next.a) / fps;
+      const dv = vs[next.b] - vs[next.a];
+      outType = "bezier";
+      outInfluence = next.x1 * 100;
+      outSpeed = safeSpeed(next.y1 * dv, next.x1 * dt);
+    }
+
+    eases.push({ inType, inSpeed, inInfluence, outType, outSpeed, outInfluence });
+  }
+
+  return { key, times, values, eases };
+}
 
 export function bakeShots(list: ShotList, viewport: Viewport, frameRate: number): BakedShots {
   const timeline = buildTimeline(list, viewport, frameRate);
   const fps = timeline.frameRate;
   const first = timeline.startFrame;
   if (!list.shots.length) {
-    return { frameRate: fps, startTime: first / fps, endTime: first / fps, frames: 0, controls: CONTROL_KEYS.map((key) => ({ key, times: [], values: [] })), holdTimes: [], markers: [], topZoom: 0, keyCount: 0, denseKeyCount: 0 };
+    return {
+      frameRate: fps,
+      startTime: first / fps,
+      endTime: first / fps,
+      frames: 0,
+      controls: CONTROL_KEYS.map((key) => ({ key, times: [], values: [], eases: [] })),
+      holdTimes: [],
+      markers: [],
+      topZoom: 0,
+      keyCount: 0,
+      denseKeyCount: 0
+    };
   }
   const count = timeline.endFrame - first + 1;
   const views: View[] = [];
@@ -341,27 +681,20 @@ export function bakeShots(list: ShotList, viewport: Viewport, frameRate: number)
   // Frames that always keep their keys: both ends of every segment, and the frames around a cut.
   const keep = new Set<number>([0, count - 1]);
   const holdFrames: number[] = [];
+  const holdSet = new Set<number>();
   for (const s of timeline.segments) {
     keep.add(s.startFrame - first);
     keep.add(s.endFrame - first);
     if (s.cut && s.startFrame > first) {
-      keep.add(s.startFrame - first - 1);
-      holdFrames.push(s.startFrame - first - 1);
+      const h = s.startFrame - first - 1;
+      keep.add(h);
+      holdSet.add(h);
+      holdFrames.push(h);
     }
   }
+  const required = Array.from(keep).sort((a, b) => a - b);
 
-  const controls = CONTROL_KEYS.map((key) => {
-    const times: number[] = [];
-    const values: number[] = [];
-    for (let f = 0; f < count; f++) {
-      const v = valueOf(views[f], key);
-      const still = f > 0 && f < count - 1 && Math.abs(v - valueOf(views[f - 1], key)) < 1e-12 && Math.abs(valueOf(views[f + 1], key) - v) < 1e-12;
-      if (still && !keep.has(f)) continue;
-      times.push((first + f) / fps);
-      values.push(v);
-    }
-    return { key, times, values };
-  });
+  const controls = CONTROL_KEYS.map((key) => buildTrackControl(key, views, timeline, list, viewport, required, holdSet));
 
   return {
     frameRate: fps,

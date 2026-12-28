@@ -69,7 +69,8 @@ function settingsLine(settings: typeof renderSettings.value): string {
   return [
     settings.supersample > 1 ? `${settings.supersample}× supersampling` : "No supersampling",
     settings.motionBlur ? `motion blur ${settings.motionBlurSamples}` : "no motion blur",
-    passes ? `${passes} pass${passes === 1 ? "" : "es"}` : "no passes"
+    passes ? `${passes} pass${passes === 1 ? "" : "es"}` : "no passes",
+    ...(settings.labels ? ["basemap labels"] : [])
   ].join(" · ");
 }
 
@@ -195,6 +196,12 @@ export function RenderTab(): JSX.Element {
                 {PASS_INFO[pass].label}
               </label>
             ))}
+          </div>
+          <div class="field-row">
+            <label class="check" title="Bake the basemap's own labels (filtered by Look > Details > Label Visibility) into preview and final renders. Off by default because Auto labels makes editable, frame-stable After Effects text layers.">
+              <input type="checkbox" data-id="render-basemap-labels" checked={settings.labels} onChange={(e) => void updateRenderSettings({ labels: (e.target as HTMLInputElement).checked })} />
+              Basemap labels
+            </label>
           </div>
         </div>
       )}
